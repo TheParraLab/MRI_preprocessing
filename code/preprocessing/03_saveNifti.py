@@ -1,5 +1,6 @@
 import os
 #import pydicom as pyd
+import json
 import glob
 import pickle
 import numpy as np
@@ -42,6 +43,15 @@ parser.add_argument('--load_dir', type=str, default=None, help='Directory to loa
 parser.add_argument('--save_dir', type=str, default=None, help='Directory to save the NIfTI files (default: $NIFTI_DIR or /FL_system/data/nifti/)')
 parser.add_argument('--ids_file', type=str, default=None,
                     help='CSV/txt file containing one ID per line. If provided, only process sessions whose name appears in this file.')
+parser.add_argument('--stamp-required', action='store_true',
+                    help='Hard-fail a conversion if its sidecar cannot be stamped '
+                         '(missing sidecar, unreadable JSON, or no matching table row). '
+                         'Default: warn and continue (the NIfTI itself is still valid).')
+parser.add_argument('--stamp-only', action='store_true',
+                    help='Backfill mode: stamp Pipeline_Stamp into every existing sidecar '
+                         'under --save_dir from Data_table_timing.csv, then exit. No '
+                         'dcm2niix conversions are run. Use to add the stamp to a cohort '
+                         'converted before the stamp feature existed.')
 args = parser.parse_args()
 LOAD_DIR = resolve_dir(args.load_dir, 'DATA_DIR', '/FL_system/data/')
 SAVE_DIR = resolve_dir(args.save_dir, 'NIFTI_DIR', '/FL_system/data/nifti/')
@@ -51,6 +61,12 @@ TEST = False
 N_TEST = 200
 PARALLEL = args.multi
 DISK_SPACE_THRESHOLD = 5 * 1024 * 1024 * 1024  # 5 GB
+# Sidecar stamping state: (SessionID, major-zfilled) -> {'ScanDur', 'table_mtime'}.
+# Populated by build_stamp_map() from Data_table_timing.csv before the
+# conversion phase; stamp_sidecar() is the only consumer. Empty map => the
+# stamp step is silently skipped (table missing).
+STAMP_MAP = {}
+STAMP_REQUIRED = False  # --stamp-required: an unstamped sidecar fails the item
 # Per-session dcm2niix wall-clock timeout (seconds); also the per-item budget
 # passed to the parallel phase as its subprocess guard (see run_with_progress).
 DCM2NIIX_TIMEOUT = args.dcm2niix_timeout
@@ -420,6 +436,19 @@ def run_cmd(command, commands):
             break
     if existing is not None:
         if _validate_nifti(existing, file_name):
+            # File is done — but a prior (pre-stamp) run may have left its
+            # sidecar without Pipeline_Stamp. Backfill it now; a failed
+            # stamp on an existing file is warn-only unless --stamp-required
+            # (the backfill script re-covers whole dirs either way).
+            if STAMP_MAP:
+                if not stamp_sidecar(output_dir, file_name, STAMP_MAP):
+                    if STAMP_REQUIRED:
+                        LOGGER.error(f'[STAMP] {file_name}: sidecar not stamped and '
+                                     f'--stamp-required set; failing item')
+                        return _result('failed', command, file_name, SessionID,
+                                       error='sidecar not stamped (--stamp-required)', t0=t0)
+                    LOGGER.warning(f'[STAMP] {file_name}: sidecar not stamped '
+                                   f'(pre-existing file); run the backfill to cover it')
             LOGGER.info(f'[SKIP] Nifti file already exists and is valid: {file_name}')
             return _result('skipped', command, file_name, SessionID, t0=t0)
         else:
@@ -519,6 +548,18 @@ def run_cmd(command, commands):
         _cleanup_partial(output_dir, file_name)
         return _result('failed', command, file_name, SessionID,
                        error='output failed validation', t0=t0)
+    # Stamp the sidecar with the table-derived ScanDur (timing provenance that
+    # travels with the scan; downstream 06 can read it instead of trusting a
+    # separately-stored CSV row). Warn-only unless --stamp-required.
+    if STAMP_MAP:
+        if not stamp_sidecar(output_dir, file_name, STAMP_MAP):
+            if STAMP_REQUIRED:
+                LOGGER.error(f'[STAMP] {file_name}: sidecar not stamped and '
+                             f'--stamp-required set; failing item')
+                return _result('failed', command, file_name, SessionID,
+                               error='sidecar not stamped (--stamp-required)', t0=t0)
+            LOGGER.warning(f'[STAMP] {file_name}: sidecar not stamped (missing/unreadable '
+                           f'JSON or no table row); NIfTI still valid')
     LOGGER.info(f'[DONE] {file_name} completed in {elapsed:.1f}s')
     return _result('ok', command, file_name, SessionID, t0=t0)
     
@@ -555,6 +596,126 @@ def makeNifti(Data_subset):
 def split_table(ID):
     return Data_table[Data_table['SessionID'] == ID].reset_index(drop=True)
 
+def build_stamp_map(csv_path: str):
+    """Populate STAMP_MAP from Data_table_timing.csv.
+
+    Key: (SessionID, Major-as-zfilled-string e.g. '01'). Value: {'ScanDur',
+    'table_mtime'} — table_mtime is the file mtime of the timing table, so a
+    downstream 06 can flag sidecars stamped against a superseded table.
+    Returns the number of rows indexed; 0 when the table is missing (the
+    stamp step then becomes a silent no-op).
+    """
+    global STAMP_MAP
+    if not os.path.exists(csv_path):
+        LOGGER.warning(f'[STAMP] Timing table {csv_path} not found; sidecar stamping disabled')
+        return 0
+    try:
+        df = pd.read_csv(csv_path, usecols=['SessionID', 'Major', 'ScanDur'], dtype=str)
+    except Exception as exc:
+        LOGGER.warning(f'[STAMP] Could not read timing table {csv_path} ({exc!r}); stamping disabled')
+        return 0
+    mt = int(os.path.getmtime(csv_path))
+    n = 0
+    for _, r in df.iterrows():
+        sid = r['SessionID']
+        mraw = r['Major']
+        if pd.isna(sid) or pd.isna(mraw):
+            continue
+        try:
+            major = f'{int(float(str(mraw).strip())):02d}'
+        except (ValueError, TypeError):
+            continue
+        STAMP_MAP[(str(sid), major)] = {
+            'ScanDur': None if pd.isna(r['ScanDur']) else r['ScanDur'],
+            'table_mtime': mt,
+        }
+        n += 1
+    return n
+
+def _stamp_scan_dur(value):
+    """Coerce a ScanDur (Siemens 0019,105A, microseconds) cell to a plain int.
+
+    Returns None for unusable values (NaN, bytes blobs, non-numeric) so the
+    caller can fall back to 'Unknown' handling in step 06 instead of
+    stamping a bad number.
+    """
+    if isinstance(value, float) and value != value:  # NaN
+        return None
+    if isinstance(value, (bytes, bytearray)):
+        try:
+            value = value.decode('ascii')
+        except UnicodeDecodeError:
+            return None
+    try:
+        return int(float(str(value).strip()))
+    except (ValueError, TypeError):
+        return None
+
+
+def stamp_sidecar(output_dir: str, file_name: str, STAMP_MAP: dict) -> bool:
+    """Write the Pipeline_Stamp block into a converted file's dcm2niix JSON
+    sidecar (timing provenance that travels with the scan).
+
+    Adds/overwrites the namespaced `Pipeline_Stamp` sub-object only — the
+    original dcm2niix keys are preserved. `file_name` is the stem passed to
+    dcm2niix `-f` (e.g. '01' for a fresh 03 output, '01_RAS' if this helper
+    is reused downstream later); the sidecar must sit next to the NIfTI as
+    `<stem>.json`. Returns True when a stamp was written or was already
+    present and current; False when no usable sidecar/table data exists
+    (callers that hard-fail on this get a retriable conversion result).
+
+    The write is atomic (temp file + replace) so an interrupted run never
+    leaves a truncated sidecar behind.
+    """
+    stem = _stemish(file_name)
+    session = os.path.basename(output_dir.rstrip('/'))
+    # Major comes from the stem's leading digits: '01' -> 01; a suffixed
+    # variant like '01_RAS' (if this helper is reused on 04/05 outputs)
+    # also resolves to 01. Purely non-numeric stems get no row.
+    major = None
+    if stem.isdigit():
+        major = stem
+    elif '_' in stem and stem.split('_', 1)[0].isdigit():
+        major = stem.split('_', 1)[0]
+    row = STAMP_MAP.get((session, major))
+    sidecar = f'{output_dir}/{stem}.json'
+    if row is None or not os.path.exists(sidecar):
+        return False
+    try:
+        with open(sidecar, 'r') as fh:
+            meta = json.load(fh)
+    except (json.JSONDecodeError, OSError) as exc:
+        LOGGER.warning(f'[STAMP] {session}/{stem}.json unreadable ({exc!r}); '
+                       f'will retry on resume')
+        return False
+    stamp = {
+        'major': major,
+        'scan_dur_us': _stamp_scan_dur(row.get('ScanDur')),
+        'table_mtime': row.get('table_mtime'),
+        # scan_dur_us = raw Siemens private tag 0019,105A in MICROSECONDS
+        # (99.8% of cohort values fall in 5e6..6e8 us; 06 applies *1e-6).
+        # null = cell was unusable; 06 falls back to the AcqTime delta.
+    }
+    if meta.get('Pipeline_Stamp') == stamp:
+        return True
+    meta['Pipeline_Stamp'] = stamp
+    tmp = f'{sidecar}.stamp-tmp'
+    try:
+        with open(tmp, 'w') as fh:
+            json.dump(meta, fh, indent=2)
+        os.replace(tmp, sidecar)
+    except OSError as exc:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        LOGGER.warning(f'[STAMP] {session}/{stem}.json write failed ({exc!r}); '
+                       f'will retry on resume')
+        return False
+    LOGGER.debug(f'[STAMP] {session}/{stem} stamped (ScanDur us={stamp["scan_dur_us"]})')
+    return True
+
+
 def _stemish(name: str) -> str:
     n = name
     for s in ('.nii.gz', '.nii'):
@@ -562,6 +723,71 @@ def _stemish(name: str) -> str:
             n = n[:-len(s)]
             break
     return n
+
+def _stamp_only():
+    """Backfill mode: stamp every existing dcm2niix sidecar under SAVE_DIR
+    from Data_table_timing.csv, then exit. No dcm2niix is run.
+
+    Walks SAVE_DIR/<SessionID>/<stem>.json; any sidecar whose (session,
+    major) has a table row gets Pipeline_Stamp written (or re-verified,
+    which is a no-op when already current). Sidecars without a table row
+    (raw/temp files, foreign leftovers) are reported, not modified.
+    Exit 1 when --stamp-required and any row-matched sidecar failed.
+    """
+    LOGGER.info(f'[{time.strftime("%H:%M:%S")}] STAMP-ONLY mode: backfilling {SAVE_DIR}')
+    n_rows = build_stamp_map(f'{LOAD_DIR}Data_table_timing.csv')
+    if n_rows == 0:
+        LOGGER.error('[STAMP-ONLY] No timing table rows available; nothing to do')
+        sys.exit(1)
+    LOGGER.info(f'[STAMP-ONLY] Loaded {n_rows} table rows')
+    if not os.path.isdir(SAVE_DIR):
+        LOGGER.error(f'[STAMP-ONLY] SAVE_DIR {SAVE_DIR} does not exist')
+        sys.exit(1)
+    stamped = updated = missing_row = failed = no_nifti = 0
+    for sid in sorted(os.listdir(SAVE_DIR)):
+        sdir = os.path.join(SAVE_DIR, sid)
+        if not os.path.isdir(sdir):
+            continue
+        for fname in sorted(os.listdir(sdir)):
+            if not fname.endswith('.json') or fname.endswith('.stamp-tmp'):
+                continue
+            stem = fname[:-len('.json')]
+            # Only stamp sidecars that own an NIfTI (skip stray JSONs)
+            has_nifti = any(os.path.exists(os.path.join(sdir, stem + e))
+                            for e in ('.nii', '.nii.gz'))
+            if not has_nifti:
+                no_nifti += 1
+                continue
+            # Derive major from the stem ('01' or '01_RAS' -> '01')
+            if stem.isdigit():
+                major = stem
+            elif '_' in stem and stem.split('_', 1)[0].isdigit():
+                major = stem.split('_', 1)[0]
+            else:
+                missing_row += 1
+                continue
+            if (sid, major) not in STAMP_MAP:
+                missing_row += 1
+                continue
+            try:
+                with open(os.path.join(sdir, fname)) as fh:
+                    was_stamped = 'Pipeline_Stamp' in json.load(fh)
+            except (json.JSONDecodeError, OSError):
+                was_stamped = False
+            if not stamp_sidecar(sdir, fname, STAMP_MAP):
+                failed += 1
+                LOGGER.warning(f'[STAMP-ONLY] {sid}/{fname}: stamp FAILED')
+            else:
+                if was_stamped:
+                    stamped += 1
+                else:
+                    updated += 1
+    LOGGER.info(f'[STAMP-ONLY] done: {updated} newly stamped, {stamped} already current, '
+                f'{failed} failed, {missing_row} skipped (no table row), {no_nifti} skipped (no NIfTI)')
+    stop_flag.set()
+    if failed and args.stamp_required:
+        LOGGER.error(f'[STAMP-ONLY] {failed} sidecar(s) failed with --stamp-required; exiting non-zero')
+        sys.exit(1)
 
 def audit_nifti_directory():
     """Audit the NIfTI directory against Data_table_timing.csv (post-conversion).
@@ -688,6 +914,21 @@ if __name__ == '__main__':
     if TEST:
         LOGGER.info(f'Running in test mode: {TEST}')
         LOGGER.info(f'Number of test sessions: {N_TEST}')
+
+    # Sidecar stamping: build the (SessionID, Major) -> ScanDur map from the
+    # timing table. Empty map = table missing -> stamping is a no-op and the
+    # run proceeds exactly as before (backwards compatible with pre-table dirs).
+    STAMP_REQUIRED = bool(args.stamp_required)
+    n_stamp_rows = build_stamp_map(f'{LOAD_DIR}Data_table_timing.csv')
+    if n_stamp_rows:
+        LOGGER.info(f'[STAMP] Sidecar stamping enabled for {n_stamp_rows} table rows '
+                    f'({"required" if STAMP_REQUIRED else "warn-only"})')
+    else:
+        LOGGER.info('[STAMP] Sidecar stamping disabled (no timing table rows)')
+
+    if args.stamp_only:
+        _stamp_only()
+        sys.exit(0)
 
     #if os.path.exists(SAVE_DIR):
     #    if len(os.listdir(SAVE_DIR)) > 0:
