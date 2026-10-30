@@ -55,6 +55,8 @@ import logging
 
 import pydicom as pyd
 import pandas as pd
+import shutil
+import zipfile
 
 # Function imports
 from multiprocessing import cpu_count
@@ -81,6 +83,7 @@ class ScanConfig:
     debug: Optional[int] = None
     dir_idx: Optional[int] = None
     dir_list: str = 'dirs_to_process.pkl'
+    extract_dir: Optional[str] = None
 
 
 def build_config() -> ScanConfig:
@@ -112,6 +115,11 @@ def build_config() -> ScanConfig:
                         help='Directory to store profiling output (default: <SAVE_DIR>/profiles/)')
     parser.add_argument('--resume', action='store_true',
                         help='Resume from available checkpoints if present')
+    parser.add_argument('--extract_dir', type=str, default=None,
+                        help='Staging directory for zip-extracted DICOM sources '
+                             '(default: <SCAN_DIR>/_dicom_extracted/). '
+                             'Set an absolute path to stage extracted archives '
+                             'outside the scan tree, e.g. on a faster/larger volume.')
     parser.add_argument('--debug', nargs='?', const=True, type=int,
                         default=0,
                         help='Enable verbose DEBUG logging in the saved log file. '
@@ -149,6 +157,7 @@ def build_config() -> ScanConfig:
         debug=debug_level,
         dir_idx=args.dir_idx,
         dir_list=args.dir_list,
+        extract_dir=args.extract_dir,
     )
 
     if cfg.sample_seed is not None:
@@ -246,6 +255,109 @@ def _has_dcm_magic(path: str) -> bool:
 
 
 # ---------------------------------------------------------------------------
+# Compressed-source handling (MSSM-style archives)
+# ---------------------------------------------------------------------------
+
+def expand_zips(cfg: ScanConfig, logger: logging.Logger) -> Optional[str]:
+    """Expand ``*.zip`` archives under ``cfg.scan_dir`` into a staging tree.
+
+    Sources where every session is a single compressed ``.zip`` directory
+    (e.g. MSSM) contain no loose ``.dcm`` files for the discovery walks to
+    see. This stage materializes them: every zip found under ``scan_dir``
+    is unpacked into a staging directory, preserving the archive's
+    relative sub-path, so the existing discovery/selection machinery runs
+    unchanged over the extracted tree.
+
+    Layout
+    ------
+    ``<staging>/<archive sub-path>/<member path>`` with a marker file
+    ``.expanded.json`` next to each expanded directory recording the
+    source zip's size and mtime.  Re-runs skip zips whose marker matches
+    (idempotent and crash-resumable); a changed source re-expands into a
+    fresh directory.  Member paths that escape the staging root
+    (zip-slip) are rejected.
+
+    Returns
+    -------
+    The staging directory (``os.path.abspath``) if any zip was found,
+    ``None`` otherwise.  Callers should prune this directory from their
+    walks so extracted files are never double-counted.
+    """
+    import json
+
+    staging = os.path.abspath(cfg.extract_dir or os.path.join(cfg.scan_dir, '_dicom_extracted'))
+
+    # Collect zips (never look inside the staging tree itself)
+    zips = []
+    for root, dirs, files in os.walk(cfg.scan_dir, followlinks=False):
+        if os.path.abspath(root) == staging:
+            continue
+        for fn in files:
+            if fn.lower().endswith('.zip'):
+                zips.append(os.path.join(root, fn))
+
+    if not zips:
+        logger.debug(f'No .zip archives found under {cfg.scan_dir}; skipping extraction stage')
+        return None
+
+    expanded = 0
+    for zpath in zips:
+        rel = os.path.relpath(zpath, cfg.scan_dir)
+        base = os.path.join(staging, os.path.dirname(rel))
+        target = os.path.join(base, os.path.splitext(os.path.basename(zpath))[0])
+        os.makedirs(base, exist_ok=True)
+
+        st = os.stat(zpath)
+        marker = os.path.join(target, '.expanded.json')
+        if os.path.isfile(marker):
+            try:
+                with open(marker, 'r') as fh:
+                    m = json.load(fh)
+                if m.get('zip_size') == st.st_size and m.get('zip_mtime') == st.st_mtime:
+                    logger.debug(f'Already expanded (marker matches): {zpath}')
+                    expanded += 1
+                    continue
+                logger.info(f'Source zip changed since expansion; re-expanding {zpath}')
+            except Exception:
+                logger.info(f'Bad or missing marker; re-expanding {zpath}')
+            # Stale: wipe and re-expand into a fresh directory
+            fresh = f'{target}.{int(time.time())}'
+            os.replace(target, fresh)
+            try:
+                shutil.rmtree(fresh)
+            except Exception as e:
+                logger.error(f'Could not remove stale extraction {fresh}: {e}')
+
+        try:
+            with zipfile.ZipFile(zpath) as zf:
+                for info in zf.infolist():
+                    dest = os.path.abspath(os.path.join(target, info.filename))
+                    if os.path.commonpath([staging, dest]) != staging:
+                        raise ValueError(f'Unsafe member path in {zpath}: {info.filename!r}')
+                    if info.is_dir():
+                        os.makedirs(dest, exist_ok=True)
+                        continue
+                    os.makedirs(os.path.dirname(dest), exist_ok=True)
+                    with zf.open(info) as src, open(dest, 'wb') as dst:
+                        shutil.copyfileobj(src, dst)
+            with open(marker, 'w') as fh:
+                json.dump({'zip_size': st.st_size, 'zip_mtime': st.st_mtime,
+                           'source': zpath}, fh)
+            logger.info(f'Expanded {zpath} -> {target}')
+            expanded += 1
+        except Exception as e:
+            logger.error(f'Failed to expand {zpath}: {e}')
+            # Partial extraction: drop the incomplete dir so a retry is clean
+            try:
+                shutil.rmtree(target, ignore_errors=True)
+            except Exception:
+                pass
+
+    logger.info(f'Zip extraction stage complete: {expanded}/{len(zips)} archives expanded into {staging}')
+    return staging if expanded else None
+
+
+# ---------------------------------------------------------------------------
 # Pipeline functions
 # ---------------------------------------------------------------------------
 
@@ -335,7 +447,8 @@ def _find_and_select_impl(directory: str,
                           n_test: Optional[int],
                           sample_pct: float,
                           sample_seed: Optional[int],
-                          logger: logging.Logger
+                          logger: logging.Logger,
+                          prune_dir: Optional[str] = None
                           ) -> tuple:
     """Single-pass directory discovery + representative selection.
 
@@ -344,6 +457,10 @@ def _find_and_select_impl(directory: str,
     in the same call, halving the number of ``pyd.dcmread`` invocations on
     directories that contain both MR slices and representative files.
 
+    If ``prune_dir`` is given, that subtree is skipped entirely (used to
+    avoid double-counting the zip-extraction staging tree when it lives
+    inside the scan directory).
+
     Returns:
         (mr_dirs, dicom_files, slice_counts)
     """
@@ -351,8 +468,12 @@ def _find_and_select_impl(directory: str,
     dicom_files = []
     slice_counts = {}
     n_found = 0
+    prune_abs = os.path.abspath(prune_dir) if prune_dir else None
 
     for root, dirs, files in os.walk(directory, followlinks=False):
+        if prune_abs is not None:
+            dirs[:] = [d for d in dirs
+                       if os.path.abspath(os.path.join(root, d)) != prune_abs]
         dcm_candidates = [f for f in files if f.lower().endswith('.dcm')]
         if not dcm_candidates:
             continue
@@ -476,7 +597,8 @@ def _scan_subdir(topdir: str, min_targets: int = 16):
     return dirs_to_scan
 
 
-def _find_dicom_worker(directory: str, sample_pct: float, sample_seed: Optional[int]) -> tuple:
+def _find_dicom_worker(directory: str, sample_pct: float, sample_seed: Optional[int],
+                       prune_dir: Optional[str] = None) -> tuple:
     """Worker for findDicom — called per directory, accepts only plain args.
 
     Returns:
@@ -485,8 +607,12 @@ def _find_dicom_worker(directory: str, sample_pct: float, sample_seed: Optional[
     logger = logging.getLogger('01_scanDicom')
     dicom_files = []
     slice_counts = {}
+    prune_abs = os.path.abspath(prune_dir) if prune_dir else None
 
     for root, dirs, files in os.walk(directory, followlinks=False):
+        if prune_abs is not None:
+            dirs[:] = [d for d in dirs
+                       if os.path.abspath(os.path.join(root, d)) != prune_abs]
         dcm_candidates = [f for f in files if f.lower().endswith('.dcm')]
         if not dcm_candidates:
             continue
@@ -583,6 +709,19 @@ def main(cfg: ScanConfig, logger: logging.Logger, out_name: str = 'Data_table.cs
     if test_mode:
         logger.info(f'Running in test mode with a maximum of {cfg.n_test} directories')
 
+    # --- Compressed-source stage (MSSM: every session is a .zip) ------------
+    # Materialize archives into a staging tree BEFORE discovery so the
+    # existing walk/selection machinery sees real .dcm files. With no zips
+    # present this is a no-op and behavior is byte-identical to before.
+    staging_dir = expand_zips(cfg, logger)
+    scan_roots = []
+    if staging_dir is not None:
+        scan_roots.append(staging_dir)
+        scan_roots.append(scan_dir)  # still pick up any loose .dcm trees
+    else:
+        scan_roots.append(scan_dir)
+    logger.info(f'Discovery roots: {scan_roots}')
+
     # Attempt to resume from checkpoint
     combined_result = None
     if cfg.resume:
@@ -595,7 +734,23 @@ def main(cfg: ScanConfig, logger: logging.Logger, out_name: str = 'Data_table.cs
         if cfg.parallel:
             # Parallel scan: we parallelize the walk by getting immediate subdirectories
             # and dispatching multiprocessing workers to walk those subtrees independently.
+            # Staging (extracted archives) is always walked directly by the main
+            # process — its contents are the actual DICOM files and need no further
+            # fan-out; the original tree is fanned out as before.
+            staging_files = []
+            staging_counts = {}
+            if staging_dir is not None:
+                staging_worker = _find_dicom_worker(
+                    staging_dir, cfg.sample_pct, cfg.sample_seed)
+                staging_files, staging_counts = staging_worker[0]
+
             target_dirs = _scan_subdir(scan_dir, min_targets=cfg.n_cpus * 4)
+            if os.path.abspath(scan_dir) == os.path.abspath(staging_dir or scan_dir):
+                target_dirs = []
+            if staging_dir is not None:
+                target_dirs = [t for t in target_dirs
+                               if os.path.abspath(t) != staging_dir
+                               and not t.startswith(staging_dir + os.sep)]
             logger.info(f'Found {len(target_dirs)} branch directories to scan in parallel')
 
             if len(target_dirs) > 1:
@@ -604,18 +759,23 @@ def main(cfg: ScanConfig, logger: logging.Logger, out_name: str = 'Data_table.cs
                     Parallel=True, P_type='hybrid', N_CPUS=cfg.n_cpus,
                     sample_pct=cfg.sample_pct, sample_seed=cfg.sample_seed,
                 )
-            else:
+            elif len(target_dirs) == 1:
                 worker_results = [run_function(
                     logger, _scan_subdir_worker, target_dirs,
                     Parallel=False, P_type='thread', N_CPUS=1,
                     sample_pct=cfg.sample_pct, sample_seed=cfg.sample_seed,
                 )]
+            else:
+                worker_results = []
             # Flatten results from all workers
             dicom_files = [f for sublist in worker_results for files, _ in sublist for f in files]
             slice_counts = {}
             for sublist in worker_results:
                 for _, counts in sublist:
                     slice_counts.update(counts)
+            # Merge the staging-tree results
+            dicom_files = dicom_files + staging_files
+            slice_counts.update(staging_counts)
             mr_dirs = list(set(os.path.dirname(f) for f in dicom_files))
 
             # Apply --test as an output limiter (never alter execution path)
@@ -625,13 +785,42 @@ def main(cfg: ScanConfig, logger: logging.Logger, out_name: str = 'Data_table.cs
                 mr_dirs = list(set(os.path.dirname(f) for f in dicom_files))
 
         else:
-            combined_result = _find_and_select_impl(
-                directory=scan_dir,
-                n_test=n_test_val,
-                sample_pct=cfg.sample_pct,
-                sample_seed=cfg.sample_seed,
-                logger=logger,
-            )
+            # Default layout: staging lives inside scan_dir, so a single walk
+            # of scan_dir covers both extracted archives and loose DICOM
+            # trees.  Only an externally placed --extract_dir needs the
+            # two-root merge.
+            scan_dir_abs = os.path.abspath(scan_dir)
+            staging_inside = (staging_dir is None
+                              or os.path.abspath(staging_dir) == scan_dir_abs
+                              or os.path.abspath(staging_dir).startswith(scan_dir_abs + os.sep))
+            if staging_inside:
+                combined_result = _find_and_select_impl(
+                    directory=scan_dir,
+                    n_test=n_test_val,
+                    sample_pct=cfg.sample_pct,
+                    sample_seed=cfg.sample_seed,
+                    logger=logger,
+                )
+            else:
+                assert staging_dir is not None  # external --extract_dir branch
+                r1 = _find_and_select_impl(
+                    directory=scan_dir, n_test=None,
+                    sample_pct=cfg.sample_pct, sample_seed=cfg.sample_seed,
+                    logger=logger,
+                )
+                r2 = _find_and_select_impl(
+                    directory=staging_dir, n_test=n_test_val,
+                    sample_pct=cfg.sample_pct, sample_seed=cfg.sample_seed,
+                    logger=logger,
+                )
+                slice_counts = {}
+                slice_counts.update(r1[2])
+                slice_counts.update(r2[2])
+                combined_result = (
+                    list(dict.fromkeys(r1[0] + r2[0])),
+                    r1[1] + r2[1],
+                    slice_counts,
+                )
             mr_dirs, dicom_files, slice_counts = combined_result
 
     # Fallback to two-pass if combined pass found nothing and we haven't already

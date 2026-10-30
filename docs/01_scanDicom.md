@@ -10,12 +10,13 @@ This is **step 1 of 6** in the MRI preprocessing pipeline. All subsequent steps 
 
 ## What It Does
 
-The script executes four logical stages:
+The script executes five logical stages:
 
-1. **Directory discovery & representative selection** — A single `_find_and_select_impl` walk traverses the tree once. Each `.dcm` read confirms MR modality and registers a series representative, eliminating redundant `pyd.dcmread()` calls vs. a two-pass design. When `--multi` is set, `_scan_subdir` splits the tree into disjoint subtrees proportional to core count × 4 so parallel `os.walk()` calls don't contend over the same filesystem nodes.
-2. **Parallel dispatch** — Hybrid workers (`ProcessPoolExecutor` wrapping inner `ThreadPoolExecutor`) walk trees independently via `_find_dicom_worker`. Process-level parallelism avoids GIL contention for CPU-bound `dcmread`; inner threads saturate I/O bandwidth per subtree.
-3. **Metadata extraction** — `_extractDicom_impl` instantiates `DICOMextract` per representative file and collects 24 DICOM header fields (PatientID, Orientation, TriggerTime, SeriesDescription, Modality, etc.) into a dict. Any individual failure produces `None` and is skipped — one bad file doesn't abort the run.
-4. **Output** — Dict list → `pd.DataFrame` → atomic CSV write (`.tmp` → `os.replace`). On success, any leftover checkpoint files are cleaned up automatically.
+1. **Archive expansion (compressed sources)** — For sources where every session is a single `.zip` directory (MSSM), `expand_zips` unpacks every `*.zip` under `--scan_dir` into a staging tree (`<scan_dir>/_dicom_extracted/` by default, override with `--extract_dir`) *before* discovery, preserving each archive's relative sub-path. Expansion is idempotent (a `.expanded.json` marker records the source zip's size + mtime; matching zips are skipped, changed zips are re-expanded into a fresh directory), crash-resumable (a failed zip's partial directory is removed so the next run starts clean), and zip-slip-safe (member paths escaping the staging root are rejected). With no zips present this stage is a no-op and behavior is byte-identical to the original design — loose-DICOM deployments (MSK) are unaffected.
+2. **Directory discovery & representative selection** — A single `_find_and_select_impl` walk traverses the tree once. Each `.dcm` read confirms MR modality and registers a series representative, eliminating redundant `pyd.dcmread()` calls vs. a two-pass design. When `--multi` is set, `_scan_subdir` splits the tree into disjoint subtrees proportional to core count × 4 so parallel `os.walk()` calls don't contend over the same filesystem nodes.
+3. **Parallel dispatch** — Hybrid workers (`ProcessPoolExecutor` wrapping inner `ThreadPoolExecutor`) walk trees independently via `_find_dicom_worker`. Process-level parallelism avoids GIL contention for CPU-bound `dcmread`; inner threads saturate I/O bandwidth per subtree. The staging tree is always walked directly by the main process; fan-out applies to the original tree.
+4. **Metadata extraction** — `_extractDicom_impl` instantiates `DICOMextract` per representative file and collects 24 DICOM header fields (PatientID, Orientation, TriggerTime, SeriesDescription, Modality, etc.) into a dict. Any individual failure produces `None` and is skipped — one bad file doesn't abort the run.
+5. **Output** — Dict list → `pd.DataFrame` → atomic CSV write (`.tmp` → `os.replace`). On success, any leftover checkpoint files are cleaned up automatically.
 
 ---
 
@@ -32,6 +33,7 @@ All runtime parameters flow through the `ScanConfig` dataclass and are set via C
 | `--sample_pct` | float | 0.0 | Percent of `.dcm` files to read per directory (0 = full scan) |
 | `--sample_seed` | int? | None | Seed for reproducible sampling |
 | `--resume` | flag | off | Resume from the last checkpoint instead of starting fresh |
+| `--extract_dir` | path? | `<scan_dir>/_dicom_extracted/` | Staging directory for zip-extracted DICOM sources. Set an absolute path to stage extracted archives outside the scan tree (e.g. on a faster/larger volume) |
 | `--checkpoint_dir` | path? | `<save_dir>/checkpoints/` | Override checkpoint storage location (useful if raw data lives on slow/shared storage) |
 | `--dir_idx` | int? | None | Index into `dirs_to_process.pkl` for HPC array-job execution |
 | `--dir_list` | path | `dirs_to_process.pkl` | Path to pickled directory list used by HPC mode |
