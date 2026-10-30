@@ -718,7 +718,7 @@ def stamp_sidecar(output_dir: str, file_name: str, STAMP_MAP: dict) -> bool:
 
 def _stemish(name: str) -> str:
     n = name
-    for s in ('.nii.gz', '.nii'):
+    for s in ('.nii.gz', '.nii', '.json'):
         if n.endswith(s):
             n = n[:-len(s)]
             break
