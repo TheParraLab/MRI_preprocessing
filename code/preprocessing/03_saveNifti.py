@@ -600,8 +600,9 @@ def build_stamp_map(csv_path: str):
     """Populate STAMP_MAP from Data_table_timing.csv.
 
     Key: (SessionID, Major-as-zfilled-string e.g. '01'). Value: {'ScanDur',
-    'table_mtime'} — table_mtime is the file mtime of the timing table, so a
-    downstream 06 can flag sidecars stamped against a superseded table.
+    'TriTime', 'table_mtime'} — table_mtime is the file mtime of the timing
+    table, so a downstream 06 can flag sidecars stamped against a superseded
+    table.
     Returns the number of rows indexed; 0 when the table is missing (the
     stamp step then becomes a silent no-op).
     """
@@ -610,7 +611,7 @@ def build_stamp_map(csv_path: str):
         LOGGER.warning(f'[STAMP] Timing table {csv_path} not found; sidecar stamping disabled')
         return 0
     try:
-        df = pd.read_csv(csv_path, usecols=['SessionID', 'Major', 'ScanDur'], dtype=str)
+        df = pd.read_csv(csv_path, usecols=['SessionID', 'Major', 'ScanDur', 'TriTime'], dtype=str)
     except Exception as exc:
         LOGGER.warning(f'[STAMP] Could not read timing table {csv_path} ({exc!r}); stamping disabled')
         return 0
