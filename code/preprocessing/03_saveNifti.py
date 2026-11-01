@@ -627,6 +627,7 @@ def build_stamp_map(csv_path: str):
             continue
         STAMP_MAP[(str(sid), major)] = {
             'ScanDur': None if pd.isna(r['ScanDur']) else r['ScanDur'],
+            'TriTime': None if pd.isna(r['TriTime']) else r['TriTime'],
             'table_mtime': mt,
         }
         n += 1
@@ -652,12 +653,40 @@ def _stamp_scan_dur(value):
         return None
 
 
+def _stamp_tri(value):
+    """Coerce a TriTime cell (raw trigger delay, ms; 0 is VALID) to a number.
+
+    Mirrors _stamp_scan_dur but keeps the value's natural type (int for
+    integral cells) and also accepts the sidecar's own TriggerDelayTime
+    (dcm2niix 0040,201B, ms) as input. Returns None for unusable values
+    (NaN, 'Unknown', non-numeric) so the caller stamps trigger_ms=null
+    instead of a bad number.
+    """
+    if isinstance(value, float) and value != value:  # NaN
+        return None
+    if isinstance(value, (bytes, bytearray)):
+        try:
+            value = value.decode('ascii')
+        except UnicodeDecodeError:
+            return None
+    try:
+        f = float(str(value).strip())
+    except (ValueError, TypeError):
+        return None
+    return int(f) if f == int(f) else f
+
+
 def stamp_sidecar(output_dir: str, file_name: str, STAMP_MAP: dict) -> bool:
     """Write the Pipeline_Stamp block into a converted file's dcm2niix JSON
     sidecar (timing provenance that travels with the scan).
 
-    Adds/overwrites the namespaced `Pipeline_Stamp` sub-object only — the
-    original dcm2niix keys are preserved. `file_name` is the stem passed to
+    Adds/updates the namespaced `Pipeline_Stamp` sub-object only — the
+    original dcm2niix keys AND any extra stamp fields from backfill/fix
+    passes (shifted, prev_major, fixed, ...) are preserved: an existing
+    block is MERGED, never replaced. The full stamp (stamp_v=3) carries
+    major, scan_dur_us, table_mtime, trigger_ms, trigger_src. A
+    shift-corrected block (prev_major present) is never re-derived from
+    the on-disk stem. `file_name` is the stem passed to
     dcm2niix `-f` (e.g. '01' for a fresh 03 output, '01_RAS' if this helper
     is reused downstream later); the sidecar must sit next to the NIfTI as
     `<stem>.json`. Returns True when a stamp was written or was already
@@ -688,6 +717,17 @@ def stamp_sidecar(output_dir: str, file_name: str, STAMP_MAP: dict) -> bool:
         LOGGER.warning(f'[STAMP] {session}/{stem}.json unreadable ({exc!r}); '
                        f'will retry on resume')
         return False
+    cur = meta.get('Pipeline_Stamp')
+    # Trigger provenance: identity-row TriTime first (0 is a VALID value —
+    # the trigger-reference frame), then the sidecar's own TriggerDelayTime
+    # (dcm2niix 0040,201B, ms); a row with no trigger at all (pres are
+    # 'Unknown' by design) stamps trigger_ms=null with trigger_src='table'.
+    tri = _stamp_tri(row.get('TriTime'))
+    if tri is not None:
+        trigger_ms, trigger_src = tri, 'table'
+    else:
+        tdt = _stamp_tri(meta.get('TriggerDelayTime'))
+        trigger_ms, trigger_src = (tdt, 'sidecar') if tdt is not None else (None, 'table')
     stamp = {
         'major': major,
         'scan_dur_us': _stamp_scan_dur(row.get('ScanDur')),
@@ -695,10 +735,45 @@ def stamp_sidecar(output_dir: str, file_name: str, STAMP_MAP: dict) -> bool:
         # scan_dur_us = raw Siemens private tag 0019,105A in MICROSECONDS
         # (99.8% of cohort values fall in 5e6..6e8 us; 06 applies *1e-6).
         # null = cell was unusable; 06 falls back to the AcqTime delta.
+        # trigger_ms = raw trigger delay in ms; 06's TT clock divides by 1000.
+        # trigger_src: 'table' = identity row (TriTime; null = row checked,
+        # no trigger), 'sidecar' = the file's own dcm2niix TriggerDelayTime.
+        'trigger_ms': trigger_ms,
+        'trigger_src': trigger_src,
+        'stamp_v': 3,
     }
-    if meta.get('Pipeline_Stamp') == stamp:
-        return True
-    meta['Pipeline_Stamp'] = stamp
+    # Up-to-date check over the fields 03 owns. Backfilled / shift-corrected
+    # sidecars carry extra keys (shifted, prev_major, fixed, ...) which must
+    # be preserved, so compare owned keys only and MERGE (never replace) the
+    # existing block on write.
+    owned = ('major', 'scan_dur_us', 'table_mtime', 'trigger_ms', 'trigger_src', 'stamp_v')
+    if isinstance(cur, dict):
+        if all(k in cur for k in owned) and all(cur[k] == stamp[k] for k in owned):
+            return True
+        if cur.get('prev_major') is not None:
+            # Shift-corrected by sidecar_shift_fix.py: major/scan_dur_us/
+            # table_mtime were already reconciled to the canonical table row
+            # and must NOT be re-derived from the (shifted) on-disk stem.
+            # Only bump stamp_v; never touch the corrected fields.
+            if 'trigger_ms' in cur and 'trigger_src' in cur:
+                if cur.get('stamp_v') != 3:
+                    merged = dict(cur)
+                    merged['stamp_v'] = 3
+                    meta['Pipeline_Stamp'] = merged
+                    return _write_sidecar(meta, sidecar, session, stem)
+                return True
+            LOGGER.warning(f'[STAMP] {session}/{stem} shift-corrected but missing '
+                           f'trigger fields; leaving as-is (run the trigger backfill)')
+            return True
+    merged = dict(cur) if isinstance(cur, dict) else {}
+    merged.update(stamp)
+    meta['Pipeline_Stamp'] = merged
+    return _write_sidecar(meta, sidecar, session, stem)
+
+
+def _write_sidecar(meta: dict, sidecar: str, session: str, stem: str) -> bool:
+    """Atomic Pipeline_Stamp write (temp file + replace); warn on failure so
+    the caller retries on resume."""
     tmp = f'{sidecar}.stamp-tmp'
     try:
         with open(tmp, 'w') as fh:
@@ -712,7 +787,7 @@ def stamp_sidecar(output_dir: str, file_name: str, STAMP_MAP: dict) -> bool:
         LOGGER.warning(f'[STAMP] {session}/{stem}.json write failed ({exc!r}); '
                        f'will retry on resume')
         return False
-    LOGGER.debug(f'[STAMP] {session}/{stem} stamped (ScanDur us={stamp["scan_dur_us"]})')
+    LOGGER.debug(f'[STAMP] {session}/{stem} sidecar stamped')
     return True
 
 
