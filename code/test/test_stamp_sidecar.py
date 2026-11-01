@@ -13,8 +13,7 @@ Exercises stamp_sidecar() / _stamp_tri() on /tmp fixtures:
 """
 import os, sys, json, shutil, hashlib, importlib.util
 
-import os as _os
-REPO = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))  # repo code/preprocessing
+REPO = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "preprocessing")  # repo code/preprocessing
 BASE = "/tmp/stamp_test_03"
 SID = "S1"
 
