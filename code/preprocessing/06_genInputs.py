@@ -526,4 +526,4 @@ if __name__ == '__main__':
         os.mkdir(SAVE_DIR)
 
 
-    run_with_progress(generate_slopes, session, Parallel=False)
+    run_with_progress(generate_slopes, session, Parallel=PARALLEL)
