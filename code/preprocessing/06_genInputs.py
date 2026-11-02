@@ -167,8 +167,13 @@ def run_with_progress(target: Callable[..., Any], items: List[Any], Parallel: bo
         updater_thread = threading.Thread(target=progress_updater, args=(progress_queue, Progress))
         updater_thread.start()
     
-    # Pass the progress queue to the target function
-    target = partial(progress_wrapper, target=target, progress_queue=progress_queue, *args, **kwargs)
+    # Pass the progress queue to the target function — only when the progress
+    # bar is active: a bare multiprocessing.Queue is not picklable and must
+    # not travel through the ProcessPoolExecutor submission path (pickling it
+    # raises "Queue objects should only be shared between processes through
+    # inheritance" the first time an item is dispatched to a worker).
+    if PROGRESS:
+        target = partial(progress_wrapper, target=target, progress_queue=progress_queue, *args, **kwargs)
 
     def _safe(item):
         """Isolate per-item failures: one bad session must not abort the batch."""
