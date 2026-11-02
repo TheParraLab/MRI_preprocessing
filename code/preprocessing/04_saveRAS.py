@@ -162,6 +162,46 @@ def compile_progress(name: str, dir: str):
     LOGGER.debug(f'Compiled progress file: {file_path}')
 
 
+def _carry_sidecar(load_dir, save_dir, src_stem, dst_stem):
+    """Carry the session sidecar into the RAS dir under the post-RAS stem.
+
+    04 is the only stage that renumbers scans (no-pre-scan decrement,
+    00a->00 merge), so the sidecar's reality is updated HERE: the file is
+    written as {dst_stem}.json (the filename is canonically the Major
+    value) and Pipeline_Stamp.major is set to the post-RAS index, with the
+    prior value preserved as prev_major.  Merge-safe: all other fields —
+    incl. the 10/31 shift-fix provenance (ras_major, table_major, shifted,
+    fixed, tol_sec) and the v3 trigger fields — are preserved.  Idempotent:
+    an existing {dst_stem}.json is never overwritten (resume-safe; the
+    pull-forward backfill may have already materialized it).  A missing or
+    unreadable sidecar is skipped: volumes are never gated on sidecar
+    availability.  Writes are atomic (tmp + os.replace).
+    """
+    sid = os.path.basename(load_dir)
+    src = os.path.join(load_dir, f'{src_stem}.json')
+    dst = os.path.join(save_dir, f'{dst_stem}.json')
+    if not os.path.exists(src) or os.path.exists(dst):
+        return
+    try:
+        with open(src, 'r') as fh:
+            side = json.load(fh)
+    except (OSError, ValueError) as e:
+        LOGGER.warning(f'{sid} | sidecar {src_stem}.json unreadable ({e}); not carried')
+        return
+    stamp = side.get('Pipeline_Stamp')
+    if isinstance(stamp, dict):
+        cur = stamp.get('major')
+        if cur != dst_stem:
+            stamp['major'] = dst_stem
+            stamp['prev_major'] = cur if cur is not None else src_stem
+    tmp = dst + '.tmp'
+    with open(tmp, 'w') as fh:
+        json.dump(side, fh, indent=2)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, dst)
+
+
 def RAS_convert(dir: str, save_path=SAVE_DIR):
     # This function converts all nifti files in the input directory to RAS orientation
     # It saves the RAS files in the output directory
@@ -233,10 +273,16 @@ def RAS_convert(dir: str, save_path=SAVE_DIR):
     for ii in Fils:
         _check_stop()
         shifted = _shift(ii)
+        out_stem = nifti_stem(shifted if no_pre_scan else ii)
+        if out_stem == '00a':
+            out_stem = '00'
         LOGGER.debug(f'{dir} | Checking if {shifted} is in {Fils_out}...')
 
         if nifti_stem(shifted) in Fils_out:
             LOGGER.warning(f'{dir} | {ii} | Already processed, skipping')
+            # Sidecar carry is idempotent: the volume may predate sidecar
+            # propagation (or the pull-forward backfill already wrote it).
+            _carry_sidecar(dir, save_path, nifti_stem(ii), out_stem)
             continue
         LOGGER.debug(f'{dir} | {ii} | Not processed, converting to RAS')
         # Load the Nifti file
@@ -269,12 +315,14 @@ def RAS_convert(dir: str, save_path=SAVE_DIR):
     
         # Create a new Nifti1Image with the RAS data and updated affine
         ras_img = nib.Nifti1Image(ras_data, ras_affine)
-        out_stem = nifti_stem(shifted if no_pre_scan else ii)
-        if out_stem == '00a':
-            out_stem = '00'
         out_name = f'{out_stem}_RAS.nii.gz'
         nib.save(ras_img, os.path.join(save_path, out_name))
         LOGGER.debug(f'{dir} | Saving: {os.path.join(save_path,out_name)}')
+
+        # Sidecar: carry the timing provenance into the RAS dir under the
+        # post-RAS stem (renamed + Pipeline_Stamp.major updated when this
+        # stage renumbered the scan).
+        _carry_sidecar(dir, save_path, nifti_stem(ii), out_stem)
     if args.dir_idx is not None:
         progress_name = f'{script_name}_{args.dir_idx}'
     else:

@@ -122,6 +122,9 @@ def align(session_dir: str, save_dir: str):
         os.path.exists(os.path.join(out_dir, f'{nifti_stem(f)}_RAS.nii.gz'))
         for f in src_files
     ):
+        # Resume path: sidecars may predate the volumes (or the pull-forward
+        # backfill already wrote them) — carry any missing.
+        _carry_sidecars(session_dir, out_dir, [nifti_stem(f) for f in src_files])
         LOGGER.info(f'All files already exist, skipping: {session_dir}')
         return 'already done'
 
@@ -202,7 +205,32 @@ def align(session_dir: str, save_dir: str):
     else:
         LOGGER.info(f'REFERENCE ALREADY PRESENT: {reference_dst}')
 
+    # Carry the sidecars (post-RAS index, stamped by 04) into the coreg dir
+    _carry_sidecars(session_dir, out_dir, [nifti_stem(f) for f in src_files])
+
     return 'completed'
+
+
+def _carry_sidecars(session_dir, out_dir, stems):
+    """Carry the session's JSON sidecars (timing provenance) from the RAS
+    dir into the coreg dir, colocated with the aligned volumes.  05 does
+    not renumber anything — the post-RAS index was applied by 04 (sidecar
+    filename + Pipeline_Stamp.major) — so this is a plain copy.  Existing
+    outputs are never overwritten (idempotent resume; the pull-forward
+    backfill may have already materialized them).  Volumes are never gated
+    on sidecar availability.
+    """
+    sid = session_dir.split(os.sep)[-1]
+    carried = 0
+    for stem in stems:
+        src = os.path.join(session_dir, f'{stem}.json')
+        dst = os.path.join(out_dir, f'{stem}.json')
+        if os.path.exists(src) and not os.path.exists(dst):
+            shutil.copy2(src, dst)
+            carried += 1
+    if carried:
+        LOGGER.debug(f'{sid} | sidecars carried to coreg: {carried}')
+    return carried
 
 
 def _progress_updater(update_queue, progress):

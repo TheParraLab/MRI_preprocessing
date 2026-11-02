@@ -1,6 +1,7 @@
 import os
 import time
 import random
+import json
 import argparse
 import pydicom as pyd
 import glob
@@ -251,24 +252,57 @@ def generate_slopes(SessionID):
     
     Fils = glob_nifti(f'{LOAD_DIR}/{SessionID}', '*')
     LOGGER.debug(f'{SessionID} | Files | {Fils} ')
-    Data = Data_table[Data_table['SessionID'] == SessionID]
-    if np.min([len(Data), len(Fils)]) < 3:
-        LOGGER.warning(f'{SessionID} | Skipping session due to insufficient number of scans (<3)')
-        return
-    
-    if len(Data) != len(Fils):
-        LOGGER.warning(f'{SessionID} | Different number of files and detected times')
-        LOGGER.warning(f'{SessionID} | Analyzing timing spreadsheet to remove non-fat saturated (assumption!)')
-        Data = Data[Data['Series_desc'].str.contains('FS', na=False)].reset_index(drop=True)
-    if not len(Data) == len(Fils):
-        LOGGER.error(f'{SessionID} | ERROR: different sizes cannot be fixed through Fat saturation')
-        return
-    Major = Data['Major'] # Major is the order of the scans
-    sorting = np.argsort(Major) # Sorting the scans
-    #LOGGER.debug(f'{SessionID} | Sorting values| {sorting.values}')
-    #LOGGER.debug(f'{SessionID} | Trigger Time | {Data["TriTime"].values}')
-    #LOGGER.debug(f'{SessionID} | Scan Duration | {Data["ScanDur"].values}')
-    
+
+    # ---- Timing source selection: sidecar-primary (post-RAS index) ----
+    # The NIfTI JSON sidecars travel with the scans: 03 stamps them, 04
+    # renames them to the post-RAS index (filename == Pipeline_Stamp.major
+    # == the RAS/coreg stem), 05 carries them into the coreg dir.  When
+    # every file has a parseable sidecar, the sidecars ARE the timing
+    # source of record: trigger_ms (TT clock, ms, 0 valid, null=Unknown),
+    # scan_dur_us (identity row's ScanDur, us) and the sidecar's own
+    # AcquisitionTime (Acq clock).  Pairing is by exact stem, so a
+    # replaced or re-ordered scan can never pair with a stale table row.
+    # The CSV timing table is used only as a per-session fallback.
+    F_stems = [nifti_stem(f) for f in Fils]
+    sidecars = {}
+    for _stem in F_stems:
+        try:
+            with open(os.path.join(os.path.dirname(Fils[0]), f'{_stem}.json'), 'r') as _fh:
+                sidecars[_stem] = json.load(_fh)
+        except (OSError, ValueError):
+            sidecars[_stem] = None
+    if len(Fils) >= 3 and all(sc is not None for sc in sidecars.values()):
+        _stamps = [(sc.get('Pipeline_Stamp') or {}) for sc in sidecars.values()]
+        raw_tri = [st.get('trigger_ms') for st in _stamps]
+        raw_dur = [st.get('scan_dur_us') for st in _stamps]
+        raw_acq = [sc.get('AcquisitionTime') for sc in sidecars.values()]
+        n = len(raw_tri)
+        LOGGER.debug(f'{SessionID} | Timing source: sidecars ({n} files, post-RAS stems)')
+    else:
+        # ---- CSV fallback (legacy positional pairing) ----
+        if Data_table is None:
+            LOGGER.error(f'{SessionID} | ERROR: sidecars incomplete and no timing table; skipping')
+            return
+        LOGGER.warning(f'{SessionID} | Timing source: CSV fallback (sidecars missing/incomplete)')
+        Data = Data_table[Data_table['SessionID'] == SessionID]
+        if np.min([len(Data), len(Fils)]) < 3:
+            LOGGER.warning(f'{SessionID} | Skipping session due to insufficient number of scans (<3)')
+            return
+
+        if len(Data) != len(Fils):
+            LOGGER.warning(f'{SessionID} | Different number of files and detected times')
+            LOGGER.warning(f'{SessionID} | Analyzing timing spreadsheet to remove non-fat saturated (assumption!)')
+            Data = Data[Data['Series_desc'].str.contains('FS', na=False)].reset_index(drop=True)
+        if not len(Data) == len(Fils):
+            LOGGER.error(f'{SessionID} | ERROR: different sizes cannot be fixed through Fat saturation')
+            return
+        Major = Data['Major'] # Major is the order of the scans
+        sorting = np.argsort(Major) # Sorting the scans
+        raw_tri = [Data['TriTime'].iloc[ii] for ii in sorting]
+        raw_dur = [Data['ScanDur'].iloc[ii] for ii in sorting]
+        raw_acq = [Data['AcqTime'].iloc[ii] for ii in sorting]
+        n = len(raw_tri)
+
     # Build a numeric time vector (seconds, relative) for every scan, index 0 = pre.
     # Two independent clocks are available per scan:
     #   TriTime  — Siemens raw-ms trigger time (0, 87259, 174108, ...) for posts;
@@ -281,10 +315,6 @@ def generate_slopes(SessionID):
     #   2. If the posts' TriTimes are missing OR all identical (no spread usable
     #      for the regression), fall back to AcqTime for the whole session.
     #   3. If neither clock yields a usable, ordered set, skip the session.
-    raw_tri = [Data['TriTime'].iloc[ii] for ii in sorting]
-    raw_dur = [Data['ScanDur'].iloc[ii] for ii in sorting]
-    raw_acq = [Data['AcqTime'].iloc[ii] for ii in sorting]
-    n = len(raw_tri)
 
     tri_s = []
     for t in raw_tri:
@@ -458,8 +488,11 @@ if __name__ == '__main__':
     try:
         Data_table = pd.read_csv('/FL_system/data/Data_table_timing.csv')
     except:
-        LOGGER.error('MISSING CRITICAL FILE | "data_table_timing.csv"')
-        exit()
+        # Sidecar-primary: the CSV is now a per-session fallback, not the
+        # source of record.  A missing table disables the fallback; it is
+        # no longer fatal (sessions with complete sidecars still process).
+        Data_table = None
+        LOGGER.warning('Timing table not readable; sidecar-primary only (CSV fallback disabled)')
      
     # Load IDs to filter by (if --ids_file provided)
     ids_to_process = None
@@ -468,7 +501,7 @@ if __name__ == '__main__':
             ids_to_process = set(line.strip() for line in f if line.strip())
         LOGGER.info(f'Loaded {len(ids_to_process)} IDs from {args.ids_file}')
 
-    session = np.unique(Data_table['SessionID'])
+    session = np.unique(Data_table['SessionID']) if Data_table is not None else np.array([])
     Dirs = os.listdir(f'{LOAD_DIR}/')
     if ids_to_process is not None:
         Dirs = [d for d in Dirs if d in ids_to_process]
