@@ -208,11 +208,18 @@ def run_with_progress(target: Callable[..., Any], items: List[Any], Parallel: bo
 
     # Run the target function with a progress bar
     if Parallel:
-        executor = ProcessPoolExecutor(max_workers=cpu_count())
+        # MRI_MAX_WORKERS bounds pool concurrency (default: all cores).
+        # On memory-tight hosts (VM102: 120 GB, no swap) big DCE sessions
+        # peak at multi-GB RSS per worker — 32 concurrent peaks OOM-killed
+        # the entire pool at 19:07 UTC 2026-11-02 (simultaneous SIGKILL,
+        # BrokenProcessPool). The work is I/O-bound (single sshfs link),
+        # so fewer workers costs no throughput but restores memory headroom.
+        n_workers = int(os.environ.get('MRI_MAX_WORKERS', cpu_count()))
+        executor = ProcessPoolExecutor(max_workers=n_workers)
         try:
             def _submit_one(idx):
                 return executor.submit(partial(_safe_worker, target=target), items[idx])
-            results = list(_run_windowed(_submit_one, len(items), 2 * cpu_count(),
+            results = list(_run_windowed(_submit_one, len(items), 2 * n_workers,
                                          LOGGER, executor=executor))
         finally:
             try:
