@@ -15,6 +15,7 @@ from functools import partial
 import subprocess
 import threading
 import queue
+import shutil
 from toolbox import _shutdown_bounded, _run_windowed, ProgressBar, get_log_dir, get_logger, resolve_dir, _terminate_executors, WORKER_TIMEOUT, nifti_stem, is_nifti_file, glob_nifti
 
 
@@ -150,6 +151,21 @@ def progress_wrapper(item, target, progress_queue, *args, **kwargs):
     _qput(progress_queue, (None, f'Processing'))
     return result
 
+def _safe_worker(item, target):
+    """Module-level per-item exception isolation for the parallel branch.
+
+    A nested closure capturing the target cannot be pickled for the
+    ProcessPoolExecutor, so the wrapper lives at module level; `target` is
+    passed through (module-level functions and picklable partials only —
+    the PROGRESS=False path submits the bare target function)."""
+    try:
+        return target(item)
+    except Exception as e:
+        item_id = item[0] if isinstance(item, tuple) and item else item
+        LOGGER.error(f'{item_id} | failed with exception: {e!r}')
+        LOGGER.exception(f'{item_id} | traceback')
+        return None
+
 def run_with_progress(target: Callable[..., Any], items: List[Any], Parallel: bool=True, *args, **kwargs) -> List[Any]:
     """Run a function with a progress bar"""
     # Initialize using a manager to allow for shared progress queue
@@ -195,7 +211,7 @@ def run_with_progress(target: Callable[..., Any], items: List[Any], Parallel: bo
         executor = ProcessPoolExecutor(max_workers=cpu_count())
         try:
             def _submit_one(idx):
-                return executor.submit(target, items[idx], *args, **kwargs)
+                return executor.submit(partial(_safe_worker, target=target), items[idx])
             results = list(_run_windowed(_submit_one, len(items), 2 * cpu_count(),
                                          LOGGER, executor=executor))
         finally:
@@ -241,11 +257,13 @@ def generate_slopes(SessionID):
     # Slope 1 - between 00 and 01
     # Slope 2 - between 01 and 0X
     if os.path.exists(SAVE_DIR + f'/{SessionID}'):
-        LOGGER.warning(f'{SessionID} | Directory already exists')
-        # Check for files in the directory
-        if len(os.listdir(SAVE_DIR + f'/{SessionID}')) < 3:
-            LOGGER.warning(f'{SessionID} | Directory does not have necessary files, reprocessing')
-            os.rmdir(SAVE_DIR + f'/{SessionID}')
+        n_files = len(os.listdir(SAVE_DIR + f'/{SessionID}'))
+        # A complete session has exactly 4 outputs (pre, slope1, slope2, post).
+        # Fewer than 4 = partial (e.g. a crashed prior run) -> wipe and redo.
+        # rmtree, not rmdir: partial dirs are non-empty and rmdir raises ENOTEMPTY.
+        if n_files < 4:
+            LOGGER.warning(f'{SessionID} | Directory incomplete ({n_files}/4 files), reprocessing')
+            shutil.rmtree(SAVE_DIR + f'/{SessionID}')
         else:
             LOGGER.debug(f'{SessionID} | Directory exists and has necessary files, skipping')
             return
