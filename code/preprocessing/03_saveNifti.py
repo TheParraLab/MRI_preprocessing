@@ -33,9 +33,12 @@ parser.add_argument('--cpus', type=int, default=0,
                     help='Number of parallel workers (ProcessPoolExecutor). 0 = auto: '
                          'min(8, max(2, (cpus-1)//2)) — sized for I/O-bound dcm2niix, not CPU. '
                          'Lower it further if dcm2niix stalls over NFS.')
-parser.add_argument('--dcm2niix_timeout', type=int, default=600,
-                    help='Per-session dcm2niix wall-clock timeout in seconds (default 600). '
-                         'A timed-out session is cleaned up and retried on resume.')
+parser.add_argument('--dcm2niix_timeout', type=int, default=1800,
+                    help='Per-conversion dcm2niix wall-clock timeout in seconds (default 1800; '
+                         'also the per-item budget for the conversion phases). Sized for '
+                         'share/CIFS-backed raw trees: on the 2026-10-20 malignant delivery '
+                         'the 600s default produced ~50 kill-cycles on slow series. '
+                         'A timed-out conversion is cleaned up and retried on resume.')
 parser.add_argument('--allow-partial', action='store_true',
                     help='Exit 0 even if the end-of-run NIfTI audit finds missing/mismatched '
                          'files (default: exit 1).')
