@@ -1,4 +1,6 @@
 import os
+import sys
+import logging
 import time
 import random
 import json
@@ -16,7 +18,7 @@ import subprocess
 import threading
 import queue
 import shutil
-from toolbox import _shutdown_bounded, _run_windowed, ProgressBar, get_log_dir, get_logger, resolve_dir, _terminate_executors, WORKER_TIMEOUT, nifti_stem, is_nifti_file, glob_nifti
+from toolbox import _drain_mp_log_to_parent, _init_child_logger, _shutdown_bounded, _run_windowed, ProgressBar, get_log_dir, get_logger, resolve_dir, _terminate_executors, WORKER_TIMEOUT, nifti_stem, is_nifti_file, glob_nifti
 
 
 def _clean_timing(value):
@@ -164,6 +166,11 @@ def _safe_worker(item, target):
         item_id = item[0] if isinstance(item, tuple) and item else item
         LOGGER.error(f'{item_id} | failed with exception: {e!r}')
         LOGGER.exception(f'{item_id} | traceback')
+        # Belt-and-suspenders: C-level aborts (numpy/nibabel) and any future
+        # logging-pipeline degradation must still reach the console log —
+        # the launcher captures worker stderr directly.
+        print(f'WORKER-FAIL | {item_id} | {type(e).__name__}: {e}',
+              file=sys.stderr, flush=True)
         return None
 
 def run_with_progress(target: Callable[..., Any], items: List[Any], Parallel: bool=True, *args, **kwargs) -> List[Any]:
@@ -215,7 +222,27 @@ def run_with_progress(target: Callable[..., Any], items: List[Any], Parallel: bo
         # BrokenProcessPool). The work is I/O-bound (single sshfs link),
         # so fewer workers costs no throughput but restores memory headroom.
         n_workers = int(os.environ.get('MRI_MAX_WORKERS', cpu_count()))
-        executor = ProcessPoolExecutor(max_workers=n_workers)
+        # Cross-process log routing (toolbox run_function pattern): forked
+        # workers push records to mp_log_q; the parent drain thread forwards
+        # them into the logger's file+stream pipeline (same log file, one
+        # writer). Without this, worker logging is lost entirely — the
+        # inherited QueueHandler points at a queue whose QueueListener thread
+        # died at fork (run 3 lost all 13 per-session failures this way).
+        mp_log_q = Queue(maxsize=10000)
+        mp_log_stop = threading.Event()
+        mp_log_thread = threading.Thread(
+            target=_drain_mp_log_to_parent,
+            args=(mp_log_q, LOGGER, mp_log_stop),
+            daemon=False,
+        )
+        mp_log_thread.start()
+        executor = ProcessPoolExecutor(
+            max_workers=n_workers,
+            initializer=_init_child_logger,
+            initargs=(LOGGER.name, LOGGER._log_level,
+                      LOGGER._file_path, LOGGER._formatter_str,
+                      mp_log_q),
+        )
         try:
             def _submit_one(idx):
                 return executor.submit(partial(_safe_worker, target=target), items[idx])
@@ -227,6 +254,16 @@ def run_with_progress(target: Callable[..., Any], items: List[Any], Parallel: bo
             except Exception as e:
                 LOGGER.warning(f'Executor shutdown issue: {e!r}; force-terminating')
                 _terminate_executors(executor)
+            # Tear down mp log queue: signal stop, wait for drain, close pipe
+            # (the drain thread flushes records queued before shutdown — no
+            # silent log loss).
+            mp_log_stop.set()
+            mp_log_thread.join(timeout=5)
+            try:
+                mp_log_q.close()
+                mp_log_q.join_thread()
+            except Exception:
+                pass
             for _ in range(1000):
                 try:
                     progress_queue.get_nowait()
