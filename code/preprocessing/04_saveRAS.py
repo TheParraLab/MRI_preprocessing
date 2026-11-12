@@ -166,7 +166,7 @@ def _carry_sidecar(load_dir, save_dir, src_stem, dst_stem):
     """Carry the session sidecar into the RAS dir under the post-RAS stem.
 
     04 is the only stage that renumbers scans (no-pre-scan decrement,
-    00a->00 merge), so the sidecar's reality is updated HERE: the file is
+    00a->00 merge, 01-gap compaction), so the sidecar's reality is updated HERE: the file is
     written as {dst_stem}.json (the filename is canonically the Major
     value) and Pipeline_Stamp.major is set to the post-RAS index, with the
     prior value preserved as prev_major.  Merge-safe: all other fields —
@@ -253,12 +253,42 @@ def RAS_convert(dir: str, save_path=SAVE_DIR):
             return
     # (no other changes; 00a detection is now extension-agnostic)
 
+    # Contiguity audit (Option A, 2026-11-12): with an effective 00 present,
+    # the only layouts this stage accepts are contiguous 00..N, or the known
+    # renumber signature 00 + 02..N (the transfer sweep renamed the
+    # pre-contrast 01 to 00, leaving a hole at 01).  The signature is
+    # compacted down (02..N -> 01..N-1); any other gap pattern is a real loss
+    # or unknown layout and aborts loudly instead of passing through —
+    # downstream 05/06 would otherwise degrade silently (coreg reference
+    # shifts to the second dynamic, slope1 fit over a stretched interval).
+    # The surviving 00/00a pair member counts as '00' (the loop remaps
+    # 00a -> 00); other suffix stems are excluded from the audit.  The
+    # no-pre-scan decrement path is untouched.
+    compact_gap = False
+    eff_stems = sorted({'00' if nifti_stem(f) in ('00', '00a') else nifti_stem(f)
+                        for f in Fils
+                        if nifti_stem(f) in ('00', '00a')
+                        or re.fullmatch(r'\d+', nifti_stem(f))})
+    if len(eff_stems) >= 2 and '00' in eff_stems:
+        if '01' in eff_stems:
+            if eff_stems != [f'{i:02d}' for i in range(len(eff_stems))]:
+                LOGGER.error(f'{dir} | Non-contiguous numeric stems {eff_stems}; refusing to renumber. Aborting session.')
+                return
+        elif eff_stems[1:] != [f'{i:02d}' for i in range(2, int(eff_stems[-1]) + 1)]:
+            LOGGER.error(f'{dir} | Non-contiguous numeric stems {eff_stems} (00 present, 01 missing, remainder not contiguous from 02); refusing to renumber. Aborting session.')
+            return
+        else:
+            compact_gap = True
+            LOGGER.warning(f'{dir} | 01 missing (renumber signature 00+02..N), compacting 02..{eff_stems[-1]} down by 1')
+
     def _shift(niiname):
-        if not no_pre_scan:
+        if not no_pre_scan and not compact_gap:
             return niiname
         stem_base = nifti_stem(niiname)
         m = re.match(r'^(\d+)([a-z]?)$', stem_base)
         if m:
+            if compact_gap and int(m.group(1)) < 2:
+                return niiname  # 00 is the anchor; only 02..N move
             new_num = int(m.group(1)) - 1
             suffix  = m.group(2) or ''
             # Re-attach the original extension by finding it on the input name
@@ -266,14 +296,18 @@ def RAS_convert(dir: str, save_path=SAVE_DIR):
             if not ext:
                 ext = '.nii.gz'
             nr = f'{new_num:02d}{suffix}{ext}'
-            LOGGER.warning(f'{dir} | Renaming {niiname} → {nr} (pre-scan missing)')
+            reason = 'pre-scan missing' if no_pre_scan else '01 missing (renumber signature)'
+            LOGGER.warning(f'{dir} | Renaming {niiname} → {nr} ({reason})')
             return nr
         return niiname
 
     for ii in Fils:
         _check_stop()
         shifted = _shift(ii)
-        out_stem = nifti_stem(shifted if no_pre_scan else ii)
+        # _shift returns the input unchanged when no renumbering applies,
+        # so `shifted` is the post-renumber name in all three layouts
+        # (identity, no-pre-scan decrement, gap compaction).
+        out_stem = nifti_stem(shifted)
         if out_stem == '00a':
             out_stem = '00'
         LOGGER.debug(f'{dir} | Checking if {shifted} is in {Fils_out}...')
