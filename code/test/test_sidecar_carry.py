@@ -13,6 +13,11 @@ Exercises, on /tmp fixtures:
   5. missing src             -> no-op
   6. unreadable sidecar      -> no-op, no partial file
   7. no Pipeline_Stamp       -> file carried through unchanged
+ 04 RAS_convert end-to-end (contiguity audit, Option A 2026-11-12):
+ 15. gap signature 00+02..04 -> compacted 00..03, warnings + sidecar prev_major
+ 16. bad gap (00,01,03)      -> loud abort, no outputs
+ 17. contiguous 00..03       -> identity, no renumber
+ 18. no pre-scan 01..04      -> legacy decrement preserved
  05 _carry_sidecars:
   8. copies missing sidecars into coreg dir (content-identical)
   9. existing dst            -> not overwritten
@@ -165,6 +170,79 @@ check("04i missing src no-op", not os.path.exists(f"{R4}/76.json"))
 m04._carry_sidecar(N4, R4, "99", "98")
 check("04j unreadable no-op", not os.path.exists(f"{R4}/98.json")
       and not os.path.exists(f"{R4}/98.json.tmp"))
+
+# ---------------------------------------------------------------------------
+# 04 RAS_convert end-to-end: contiguity audit + gap compaction (Option A)
+# ---------------------------------------------------------------------------
+def mk_niftis(d, stems):
+    os.makedirs(d, exist_ok=True)
+    for s in stems:
+        img = nib.Nifti1Image(np.random.RandomState(int(s) + 1).rand(4, 4, 2).astype("float32"),
+                              np.eye(4))
+        nib.save(img, f"{d}/{s}.nii.gz")
+        write(f"{d}/{s}.json", {"SeriesDescription": f"sc{s}",
+                                "Pipeline_Stamp": {"major": s, "trigger_ms": 1000 * int(s),
+                                                   "trigger_src": "table", "stamp_v": 3}})
+
+def run04(d, out):
+    os.makedirs(out, exist_ok=True)
+    pf = os.path.join(m04.LOG_DIR, ".progress", "04_saveRAS.txt")
+    if os.path.exists(pf):          # fresh progress state per run
+        os.remove(pf)
+    old_save = m04.SAVE_DIR
+    m04.SAVE_DIR = out              # check_disk_space reads the module global
+    r04.msgs.clear()
+    res = m04.RAS_convert(d, save_path=out)
+    m04.SAVE_DIR = old_save
+    return res
+
+NG, RG = os.path.join(BASE, "nifti_04_gap"), os.path.join(BASE, "ras_04_gap")
+NB, RB = os.path.join(BASE, "nifti_04_badgap"), os.path.join(BASE, "ras_04_badgap")
+NC, RC = os.path.join(BASE, "nifti_04_contig"), os.path.join(BASE, "ras_04_contig")
+ND, RD = os.path.join(BASE, "nifti_04_nopre"), os.path.join(BASE, "ras_04_nopre")
+mk_niftis(NG, ["00", "02", "03", "04"])   # renumber signature: 00 + 02..04
+mk_niftis(NB, ["00", "01", "03"])         # bad gap: 02 missing
+mk_niftis(NC, ["00", "01", "02", "03"])   # contiguous: identity
+mk_niftis(ND, ["01", "02", "03", "04"])   # no pre-scan: legacy decrement
+
+def ras_outs(d):
+    return {f[:-len("_RAS.nii.gz")] for f in os.listdir(d) if f.endswith("_RAS.nii.gz")}
+
+def outdir(d, out):
+    # RAS_convert nests outputs under <save_path>/<basename(input dir)>
+    # (04_saveRAS.py: save_path = os.path.join(save_path, dir.split(os.sep)[-1]))
+    return os.path.join(out, os.path.basename(d))
+
+print("== 04 RAS_convert: contiguity audit (Option A) ==")
+# 15. gap signature -> compacted 00..03
+res = run04(NG, RG)
+check("04k gap signature compacted", res == 'completed' and ras_outs(outdir(NG, RG)) == {"00", "01", "02", "03"},
+      f"res={res} got {sorted(ras_outs(outdir(NG, RG)))}")
+check("04l renumber warnings logged",
+      any("01 missing (renumber signature" in m for _, m in r04.msgs)
+      and any("Renaming 02.nii.gz → 01.nii.gz" in m for _, m in r04.msgs),
+      f"msgs={[m for _, m in r04.msgs if 'Renam' in m or 'signature' in m]}")
+s = read(f"{outdir(NG, RG)}/01.json").get("Pipeline_Stamp", {})
+check("04m compacted sidecar major/prev", s.get("major") == "01" and s.get("prev_major") == "02",
+      f"got {s}")
+s0 = read(f"{outdir(NG, RG)}/00.json").get("Pipeline_Stamp", {})
+check("04n anchor 00 untouched", s0.get("major") == "00" and "prev_major" not in s0, f"got {s0}")
+
+# 16. bad gap -> loud abort, no outputs
+res = run04(NB, RB)
+check("04o bad gap aborts loudly", res is None and ras_outs(outdir(NB, RB)) == set()
+      and any(lvl == "E" and "Non-contiguous numeric stems" in m for lvl, m in r04.msgs),
+      f"res={res} outs={sorted(ras_outs(outdir(NB, RB)))} errs={[m for lvl, m in r04.msgs if lvl == 'E']}")
+
+# 17. contiguous -> identity, no renumber
+run04(NC, RC)
+check("04p contiguous identity", ras_outs(outdir(NC, RC)) == {"00", "01", "02", "03"}
+      and not any("Renaming" in m for _, m in r04.msgs), f"got {sorted(ras_outs(outdir(NC, RC)))}")
+
+# 18. no pre-scan -> legacy decrement preserved
+run04(ND, RD)
+check("04q no-pre-scan decrement kept", ras_outs(outdir(ND, RD)) == {"00", "01", "02", "03"}
+      and any("Pre-scan 00 missing" in m for _, m in r04.msgs), f"got {sorted(ras_outs(outdir(ND, RD)))}")
 
 # ---------------------------------------------------------------------------
 # 05 fixtures
