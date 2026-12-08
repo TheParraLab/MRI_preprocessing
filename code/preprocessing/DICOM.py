@@ -34,6 +34,7 @@ _DCM_SPECIFIC_TAGS = (
     tag.Tag('DiffusionBValue'),           # DWI()
     tag.Tag('ImageType'),                 # Type()
     tag.Tag('SeriesNumber'),              # Series()
+    tag.Tag('InstanceNumber'),            # Instance() slice index (0020,0013)
     tag.Tag('PatientName'),               # Name()
     tag.Tag('PatientBirthDate'),          # DOB()
     ('0019', '105A'),                    # ScanDur() private acquisition duration
@@ -263,6 +264,20 @@ class DICOMextract:
         except Exception as e:
             self.log_error('Unable to read TriggerTime', e)
             return self.UNKNOWN
+
+    def Instance(self) -> int:
+        """Attempts to extract the instance (slice) number of the scan.
+
+        InstanceNumber (0020,0013) is the DICOM-standard slice index and does
+        not depend on the export's filename convention. Returns -1 when the
+        tag is absent or unreadable so callers can fall back to filename
+        parsing (see DICOMsplit._resolve_slices).
+        """
+        try:
+            return int(self.metadata.InstanceNumber)
+        except Exception as e:
+            self.log_error('Unable to read InstanceNumber', e)
+            return -1
         
     def Inj(self) -> str:
         """Attempts to extract the injection time of the scan"""
@@ -1531,6 +1546,7 @@ class DICOMsplit():
             'TriTime': [],
             'InjTime': [],
             'Series': [],
+            'Slice': [],
         }
         for file in files:
             try:
@@ -1543,6 +1559,7 @@ class DICOMsplit():
                 info['TriTime'].append(extractor.Tri())
                 info['InjTime'].append(extractor.Inj())
                 info['Series'].append(extractor.Series())
+                info['Slice'].append(extractor.Instance())
                 del extractor
             except Exception as e:
                 self.logger.warning(f'Skipping corrupt DICOM file {file}: {e} | [{self.Session_ID}]')
@@ -1593,38 +1610,73 @@ class DICOMsplit():
         second-to-last dash-delimited token of the path. Returns -1 when no
         digits can be parsed. Note: for dash-free filenames the only dashes in
         the path are path components (e.g. the archive id), so every file
-        parses to the same value — sort_scans detects that via a uniqueness
-        check and falls back to a per-file rank.
+        parses to the same value; _resolve_slices detects that via a
+        per-group uniqueness check and falls back to a per-file rank. This
+        parser is Tier 2 of _resolve_slices; Tier 1 is the DICOM
+        InstanceNumber header captured by scan_all().
         """
         token = str(path).split('-')[-2]
         digits = ''.join(filter(str.isdigit, token))
         return int(digits) if digits else -1
 
     def _fallback_slices_if_degenerate(self):
-        """Guard (ISSUE-001): when the filename convention does not encode the
-        slice index (e.g. SITE_B_22-839 underscore naming — every file parsed to
-        the same value), re-derive Slice as a deterministic per-file rank
-        (1..n by PATH order) within each TriTime group so each phase still
-        yields exactly one representative row. No-op when Slice is already
-        unique (the healthy dash-suffixed convention)."""
+        """Guard (ISSUE-001): when the slice convention does not yield values
+        unique WITHIN a TriTime group (e.g. SITE_B_22-839 underscore naming,
+        where every file parses to the same value), re-derive Slice as a
+        deterministic per-file rank (1..n by PATH order) within each group so
+        each phase still yields exactly one representative row.
+
+        Uniqueness is checked per group, not globally: sort_scans only needs
+        uniqueness within a TriTime group, and a per-phase InstanceNumber
+        (1..n repeating across phases) is healthy and must not trigger the
+        fallback. No-op when every group is already unique."""
         if self.scan_results is None or self.scan_results.empty:
             return
-        if self.scan_results['Slice'].nunique() < len(self.scan_results):
-            self.logger.warning(
-                f'Slice values derived from filenames are not unique '
-                f'(nunique={self.scan_results["Slice"].nunique()} of {len(self.scan_results)}); '
-                f'using per-file rank within each TriTime group | [{self.Session_ID}]')
-            self.scan_results['Slice'] = (
-                self.scan_results.sort_values('PATH', kind='stable')
-                .groupby('TriTime', group_keys=False)['PATH']
-                .rank(method='first')
-                .astype(int)
-            )
+        grp = self.scan_results.groupby('TriTime')['Slice']
+        if not bool((grp.nunique() < grp.size()).any()):
+            return
+        self.logger.warning(
+            f'Slice values are not unique within at least one TriTime group '
+            f'(nunique={self.scan_results["Slice"].nunique()} of {len(self.scan_results)}); '
+            f'using per-file rank within each TriTime group | [{self.Session_ID}]')
+        self.scan_results['Slice'] = (
+            self.scan_results.sort_values('PATH', kind='stable')
+            .groupby('TriTime', group_keys=False)['PATH']
+            .rank(method='first')
+            .astype(int)
+        )
+
+    def _resolve_slices(self):
+        """Resolve the Slice index for every scanned file, highest fidelity first.
+
+        Tier 1: DICOM InstanceNumber (0020,0013), captured by scan_all() into
+            the 'Slice' column. The acquisition-standard slice index, correct
+            regardless of filename convention (SOPInstanceUID names, SITE_A
+            dash names, SITE_B underscore names).
+        Tier 2: filename parsing (_parse_slice) for scan frames with no usable
+            InstanceNumber (directory_scan caches written before Tier 1
+            existed, or exports that omit the tag). Files with partial
+            coverage get their gaps filled from filenames.
+        Tier 3: per-group rank (_fallback_slices_if_degenerate) when neither
+            convention yields values unique within a TriTime group.
+        """
+        if self.scan_results is None or self.scan_results.empty:
+            return
+        if 'Slice' in self.scan_results.columns:
+            hdr = pd.to_numeric(self.scan_results['Slice'], errors='coerce').fillna(-1).astype(int)
+            if (hdr > 0).any():
+                gap = hdr <= 0
+                if gap.any():
+                    hdr[gap] = self.scan_results.loc[gap, 'PATH'].apply(self._parse_slice)
+                self.scan_results['Slice'] = hdr
+                self._fallback_slices_if_degenerate()
+                return
+        self.scan_results['Slice'] = self.scan_results['PATH'].apply(self._parse_slice)
+        self._fallback_slices_if_degenerate()
 
     def sort_scans(self, scan_results: pd.DataFrame = None):
         """Sorts the scans based on the Series number"""
-        self.scan_results['Slice'] = self.scan_results['PATH'].apply(self._parse_slice)
-        self._fallback_slices_if_degenerate()
+        self._resolve_slices()
         self.temporary_relocations = []
         original_table = self.dicom_table.copy()
         self.dicom_table = self.dicom_table.loc[self.dicom_table['Pre_scan'] == 1]
