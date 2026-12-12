@@ -5,6 +5,7 @@ import time
 import random
 import json
 import argparse
+import gc
 import pydicom as pyd
 import glob
 import numpy as np
@@ -546,6 +547,13 @@ def generate_slopes(SessionID):
 
     nib.save(nib.Nifti1Image(post.astype('float32'), img.affine, img.header), SAVE_DIR + f'/{SessionID}/post.nii')
     LOGGER.debug(f'{SessionID} | Saved post contrast scan')
+
+    # ---- Memory cleanup: release large arrays between sessions ----
+    # Workers persist across tasks (ProcessPoolExecutor has no maxtasksperchild);
+    # without explicit release, numpy/glibc retain the buffers and RSS compounds
+    # across sessions until the cgroup OOM-kills the worker.
+    del data0, T, D, slope1, slope2, data1, post
+    gc.collect()
 
     ###################################
 
