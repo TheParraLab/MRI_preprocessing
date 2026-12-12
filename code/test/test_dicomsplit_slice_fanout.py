@@ -23,6 +23,7 @@ Fix under test:
 Run with: pytest code/test/test_dicomsplit_slice_fanout.py -v
 """
 
+import os
 import sys
 from pathlib import Path
 
@@ -42,7 +43,7 @@ NUM_POST = 3
 TRIGGERS = ['000000', '020000', '040000']
 
 
-def _write_dcm(path, trigger, desc):
+def _write_dcm(path, trigger, desc, instance=None):
     """Minimal MR DICOM file carrying the tags DICOMsplit/DICOMextract read."""
     file_meta = FileMetaDataset()
     file_meta.MediaStorageSOPClassUID = pydicom.uid.SecondaryCaptureImageStorage
@@ -59,16 +60,20 @@ def _write_dcm(path, trigger, desc):
     ds.BodyPartExamined = 'BREAST'
     ds.SeriesDescription = desc
     ds.TriggerTime = trigger
+    if instance is not None:
+        ds.InstanceNumber = instance
     ds.RepetitionTime = 500.0  # Modality() derives T1 from RT
     ds.save_as(path, enforce_file_format=True)
     return str(path)
 
 
-def _make_session(tmp_path, naming):
+def _make_session(tmp_path, naming, instance_numbers=False):
     """Pre dir (6 files) + post dir (18 files = 3 TriTimes x 6 slices) plus the
     01-style table DICOMsplit expects. ``naming`` is 'underscore' (dash-free
     filenames — the degenerate case) or 'dash' (SITE_A-style, slice index as the
-    second-to-last dash token)."""
+    second-to-last dash token). ``instance_numbers`` stamps each file with a
+    DICOM InstanceNumber (phase p, slice k -> (p+1)*100+k) so the Tier-1
+    header path is exercised independently of filename conventions."""
     pre_dir = tmp_path / "SCANS" / "4" / "DICOM"
     post_dir = tmp_path / "SCANS" / "6" / "DICOM"
     pre_dir.mkdir(parents=True)
@@ -80,11 +85,13 @@ def _make_session(tmp_path, naming):
         return f"img_{n:04d}_1.2.840.113619.2.176.6945.1.1.1.dcm"
 
     for k in range(PRE_SLICES):
-        _write_dcm(pre_dir / fname(k + 1), '000000', 'FAT: AX, 3D T1 FS, PRE')
+        _write_dcm(pre_dir / fname(k + 1), '000000', 'FAT: AX, 3D T1 FS, PRE',
+                   instance=(100 + k + 1) if instance_numbers else None)
     for ph, trig in enumerate(TRIGGERS):
         for k in range(PRE_SLICES):
             _write_dcm(post_dir / fname(ph * PRE_SLICES + k + 1), trig,
-                       f'FAT: Ph{ph + 1}/AX, 3D T1 FS, POST')
+                       f'FAT: Ph{ph + 1}/AX, 3D T1 FS, POST',
+                       instance=((ph + 1) * 100 + k + 1) if instance_numbers else None)
 
     table = pd.DataFrame({
         'SessionID': ['S_1'] * 2,
@@ -160,3 +167,47 @@ def test_exactly_one_guard_fails_loud(tmp_path, monkeypatch):
     # The guard must drop the session (empty table) — never fan out to 18 rows.
     assert splitter.dicom_table.empty, 'degenerate Slice must drop the session'
     assert 'Split_Slice_Count_Mismatch' in splitter.removed
+
+
+def test_instance_number_header_wins(tmp_path):
+    """Tier 1: DICOM InstanceNumber (0020,0013) drives Slice when present.
+
+    Dash-free filenames (degenerate for _parse_slice) PLUS valid
+    InstanceNumbers: the header index must win over both filename parsing and
+    the per-file rank fallback. InstanceNumbers are deliberately offset per
+    phase (101..106 / 201..206 / 301..306) so a rank fallback (1..6 per
+    group) is unmistakable.
+    """
+    table = _make_session(tmp_path, 'underscore', instance_numbers=True)
+    splitter = _split(table, tmp_path)
+
+    assert not splitter.dicom_table.empty, 'session should survive'
+    expected = sorted((p + 1) * 100 + k
+                      for p in range(NUM_POST) for k in range(1, PRE_SLICES + 1))
+    assert sorted(splitter.scan_results['Slice'].tolist()) == expected
+
+    post = splitter.dicom_table[splitter.dicom_table['Pre_scan'] != 1]
+    assert len(post) == NUM_POST
+    # Representative per phase = lowest InstanceNumber of that phase
+    assert sorted(post['Slice'].tolist()) == [101, 201, 301]
+    # Relocation names carry the true slice index, not a rank
+    reloc_basenames = {os.path.basename(dst) for _, dst in splitter.temporary_relocations}
+    assert {'101.dcm', '201.dcm', '301.dcm'} <= reloc_basenames
+    assert '001.dcm' not in reloc_basenames
+    assert len(splitter.temporary_relocations) == PRE_SLICES * NUM_POST
+
+
+def test_legacy_cache_without_slice_column(tmp_path):
+    """Tier 2: a directory_scan cache written before the Slice column existed
+    (loaded frames have no 'Slice') must still resolve via filename parsing."""
+    table = _make_session(tmp_path, 'dash')
+    splitter = DICOMsplit(table, tmp_save=str(tmp_path / "tmp"))
+    assert splitter.SCAN
+    splitter.scan_all()
+    splitter.scan_results = splitter.scan_results.drop(columns=['Slice'])
+    splitter.sort_scans()
+
+    assert not splitter.dicom_table.empty
+    post = splitter.dicom_table[splitter.dicom_table['Pre_scan'] != 1]
+    assert len(post) == NUM_POST
+    assert splitter.scan_results['Slice'].max() == PRE_SLICES * NUM_POST
