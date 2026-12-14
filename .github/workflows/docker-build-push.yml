@@ -1,26 +1,23 @@
 name: Docker Build & Push
 
 on:
+  # Stable channel: versioned images on tag push or release publish.
+  push:
+    tags: ['v*']
   release:
     types: [published]
-  push:
-    branches: [main]
-    paths:
-      - "control_system/dockerfile"
-      - "control_system/**"
-      - "code/**"
-      - "requirements*.txt"
-      # Workflow changes (e.g. tag/push logic like this file's own aliases)
-      # must rebuild + republish, or a fix here would never take effect.
-      - ".github/workflows/**"
+  # Dev channel: nightly build of `latest` from main (<=1/day, decoupled from merges).
+  schedule:
+    - cron: '0 8 * * *'  # 08:00 UTC ~= 3am EST
+  # Manual escape hatch: build any branch/tag on demand.
   workflow_dispatch:
 
 jobs:
   build-and-push:
     runs-on: ubuntu-latest
-    # Two variants per push:
-    #   USE_CUDA=OFF → <tag>      (CPU-only reg_f3d, runs on any node)
-    #   USE_CUDA=ON  → <tag>-gpu  (CUDA-linked reg_f3d, GPU nodes only)
+    # Two variants per build:
+    #   USE_CUDA=OFF -> <tag>      (CPU-only reg_f3d, runs on any node)
+    #   USE_CUDA=ON  -> <tag>-gpu  (CUDA-linked reg_f3d, GPU nodes only)
     strategy:
       fail-fast: false
       matrix:
@@ -45,10 +42,12 @@ jobs:
       - name: Set base tag
         id: meta
         run: |
-          if [[ "${{ github.ref_name }}" == "main" ]]; then
-            echo "BASE_TAG=latest" >> "$GITHUB_OUTPUT"
+          if [[ "${{ github.event_name }}" == "schedule" ]]; then
+            echo "BASE_TAG=latest" >> "$GITHUB_OUTPUT"                  # nightly -> latest
+          elif [[ "${{ github.ref_name }}" == "main" ]]; then
+            echo "BASE_TAG=latest" >> "$GITHUB_OUTPUT"                  # dispatch on main -> latest
           else
-            echo "BASE_TAG=${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
+            echo "BASE_TAG=${{ github.ref_name }}" >> "$GITHUB_OUTPUT"  # tag/release -> version
           fi
 
       - name: Build Docker image
@@ -69,7 +68,7 @@ jobs:
           docker push "${FOU_RDOU_URL}/parra-lab/mri_preprocessing:${TAG}"
           IMAGE="${FOU_RDOU_URL}/parra-lab/mri_preprocessing"
           echo ""
-          echo "✅ On the HPC, pull with:"
+          echo "On the HPC, pull with:"
           echo "   apptainer pull ${IMAGE}${{ matrix.tag_suffix }}.sif docker://${IMAGE}:${TAG}"
 
       - name: Push to DockerHub
@@ -79,15 +78,12 @@ jobs:
           echo "${DHUB_TOKEN}" | docker login -u "${DHUB_USER}" --password-stdin
           docker tag "mri_preprocessing:${TAG}" "${DHUB_REPO}:${TAG}"
           docker push "${DHUB_REPO}:${TAG}"
-          # ONLY the CPU leg may own the floating "latest" alias. The GPU leg
-          # must never alias latest (earlier it pushed its CUDA-linked image
-          # as "latest" whenever TAG=latest-gpu, racing the CPU leg).
-          if [ "${{ matrix.tag_suffix }}" = "" ] && [ "${TAG}" != "latest" ]; then
-            docker tag "mri_preprocessing:${TAG}" "${DHUB_REPO}:latest"
-            docker push "${DHUB_REPO}:latest"
-          fi
+          # NOTE: `latest` is intentionally NOT aliased here. Under the nightly
+          # policy, `latest` is produced only by the scheduled build (and manual
+          # dispatch on main); versioned tags/releases publish their own tag and
+          # leave `latest` untouched. The GPU leg only ever pushes -gpu.
           echo ""
-          echo "✅ Also on DockerHub:"
+          echo "Also on DockerHub:"
           echo "   apptainer pull ${DHUB_REPO}${{ matrix.tag_suffix }}.sif docker://${DHUB_REPO}:${TAG}"
 
       - name: Fail if no registry was configured
