@@ -464,7 +464,7 @@ def generate_slopes(SessionID):
     # (published load_and_preprocess) needs the per-session pre on disk to
     # compute its p95 reference; it silently skips normalization if absent.
     # Written raw (no /p95) to match the 06 raw-output convention.
-    nib.save(nib.Nifti1Image(data0.astype("float32"), img.affine), SAVE_DIR + f"/{SessionID}/pre.nii")
+    nib.save(nib.Nifti1Image(data0.astype("float32"), img.affine), SAVE_DIR + f"/{SessionID}/pre.nii.gz")
     LOGGER.debug(f"{SessionID} | Saved pre (raw)")
 
     header = img.header.copy()
@@ -515,7 +515,7 @@ def generate_slopes(SessionID):
     LOGGER.debug(f'{SessionID} | Slope 1 shape: {slope1.shape}')
     LOGGER.debug(f'{SessionID} | Header shape: {header.get_data_shape()}')
 
-    nib.save(nib.Nifti1Image(slope1.astype('float32'), img.affine, header), SAVE_DIR + f'/{SessionID}/slope1.nii')
+    nib.save(nib.Nifti1Image(slope1.astype('float32'), img.affine, header), SAVE_DIR + f'/{SessionID}/slope1.nii.gz')
     LOGGER.debug(f'{SessionID} | Saved slope 1')
 
     ###################################
@@ -530,7 +530,7 @@ def generate_slopes(SessionID):
     LOGGER.debug(f'{SessionID} | Slope 2 shape: {slope2.shape}')
     LOGGER.debug(f'{SessionID} | Header shape: {header.get_data_shape()}')
 
-    nib.save(nib.Nifti1Image(slope2.astype('float32'), img.affine, header), SAVE_DIR + f'/{SessionID}/slope2.nii')
+    nib.save(nib.Nifti1Image(slope2.astype('float32'), img.affine, header), SAVE_DIR + f'/{SessionID}/slope2.nii.gz')
     LOGGER.debug(f'{SessionID} | Saved slope 2')
 
     ###################################
@@ -545,7 +545,7 @@ def generate_slopes(SessionID):
     LOGGER.debug(f'{SessionID} | Post contrast shape: {post.shape}')
     LOGGER.debug(f'{SessionID} | Header shape: {header.get_data_shape()}')
 
-    nib.save(nib.Nifti1Image(post.astype('float32'), img.affine, img.header), SAVE_DIR + f'/{SessionID}/post.nii')
+    nib.save(nib.Nifti1Image(post.astype('float32'), img.affine, img.header), SAVE_DIR + f'/{SessionID}/post.nii.gz')
     LOGGER.debug(f'{SessionID} | Saved post contrast scan')
 
     # ---- Memory cleanup: release large arrays between sessions ----
