@@ -372,7 +372,7 @@ def test_05_carry_sidecars(env):
 def test_06_sidecar_primary(env):
     """06a-06c: full sidecars + no CSV -> sidecar-primary, pre via sidecar scan_dur."""
     out = env.run06("S1_sidecar", None)
-    assert (os.path.exists(f"{out}/pre.nii") and os.path.exists(f"{out}/slope1.nii")), \
+    assert (os.path.exists(f"{out}/pre.nii.gz") and os.path.exists(f"{out}/slope1.nii.gz")), \
         f"06a sidecar-only completes, msgs={env.r06.msgs[-3:]}"
     assert any("Timing source: sidecars" in m for _, m in env.r06.msgs), "06b sidecar branch logged"
     assert any("pre via ScanDur" in m for _, m in env.r06.msgs), f"06c pre via sidecar scan_dur, msgs={env.r06.msgs[-3:]}"
@@ -381,7 +381,7 @@ def test_06_sidecar_primary(env):
 def test_06_sidecar_ignores_wrong_csv(env):
     """06d: full sidecars + WRONG csv -> csv never consulted, no fallback."""
     out = env.run06("S2_sidecar_csv", env.wrong_df("S2_sidecar_csv"))
-    assert (os.path.exists(f"{out}/pre.nii")
+    assert (os.path.exists(f"{out}/pre.nii.gz")
             and not any("CSV fallback" in m for _, m in env.r06.msgs)
             and any("Timing source: sidecars" in m for _, m in env.r06.msgs)), "06d csv ignored w/ full sidecars"
 
@@ -389,12 +389,12 @@ def test_06_sidecar_ignores_wrong_csv(env):
 def test_06_csv_fallback_when_sidecar_missing(env):
     """06e: missing sidecar + csv -> CSV fallback used."""
     out = env.run06("S3_missing", env.good_df("S3_missing"))
-    assert (os.path.exists(f"{out}/pre.nii")
+    assert (os.path.exists(f"{out}/pre.nii.gz")
             and any("CSV fallback" in m for _, m in env.r06.msgs)), f"06e csv fallback used, msgs={env.r06.msgs[-3:]}"
 
 
 def test_06_skip_when_no_timing_source(env):
     """06f: missing sidecar + no csv -> session skipped, no output."""
     out = env.run06("S4_missing", None)
-    assert (not os.path.exists(f"{out}/pre.nii")
+    assert (not os.path.exists(f"{out}/pre.nii.gz")
             and any("no timing table" in m for _, m in env.r06.msgs)), f"06f no csv no sidecars -> skip, msgs={env.r06.msgs[-3:]}"

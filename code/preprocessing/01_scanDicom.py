@@ -45,6 +45,7 @@ import re
 import sys
 import fcntl
 import time
+import threading
 import argparse
 import subprocess
 import pickle
@@ -63,6 +64,68 @@ from multiprocessing import cpu_count
 # Custom imports
 from toolbox import get_logger, resolve_dir, run_function
 from DICOM import DICOMextract
+
+MEMTRACK_INTERVAL_S = 30.0  # seconds between memory snapshots
+
+
+class MemoryTracker:
+    """Background thread that logs process/host memory every MEMTRACK_INTERVAL_S seconds.
+
+    Designed for long-running HPC scans where RSS grows monotonically during
+    the discovery walk and the job is vulnerable to OOM kills.  Reads
+    /proc/self/status (VmRSS) and /proc/meminfo (MemAvailable) on Linux;
+    silently no-ops on platforms where those files are absent.
+    """
+
+    def __init__(self, logger: logging.Logger, interval_s: float = MEMTRACK_INTERVAL_S):
+        self._logger = logger
+        self._interval_s = interval_s
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+    def _read_vm_rss_mb(self) -> Optional[float]:
+        try:
+            with open('/proc/self/status') as f:
+                for line in f:
+                    if line.startswith('VmRSS:'):
+                        return int(line.split()[1]) / 1024.0
+        except Exception:
+            pass
+        return None
+
+    def _read_mem_available_mb(self) -> Optional[float]:
+        try:
+            with open('/proc/meminfo') as f:
+                for line in f:
+                    if line.startswith('MemAvailable:'):
+                        return int(line.split()[1]) / 1024.0
+        except Exception:
+            pass
+        return None
+
+    def _run(self) -> None:
+        while not self._stop.wait(self._interval_s):
+            parts = []
+            rss = self._read_vm_rss_mb()
+            if rss is not None:
+                parts.append(f'VmRSS={rss:.0f}MiB')
+            avail = self._read_mem_available_mb()
+            if avail is not None:
+                parts.append(f'MemAvailable={avail:.0f}MiB')
+            if parts:
+                self._logger.info('[memtrack] ' + ' '.join(parts))
+
+    def start(self) -> None:
+        if self._thread is not None:
+            return
+        self._thread = threading.Thread(target=self._run, name='memtrack', daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=5)
+            self._thread = None
 
 
 @dataclass
@@ -702,6 +765,10 @@ def main(cfg: ScanConfig, logger: logging.Logger, out_name: str = 'Data_table.cs
         logger.error(f'To re-run this step, delete the existing {out_name} file')
         return
 
+    # Start background memory tracking for the long discovery walk
+    memtrack = MemoryTracker(logger)
+    memtrack.start()
+
     # --- Combined scan & representative selection (single walk) ------
     logger.info('Finding all directories containing DICOM files')
     test_mode = cfg.test is not None
@@ -784,6 +851,9 @@ def main(cfg: ScanConfig, logger: logging.Logger, out_name: str = 'Data_table.cs
                 slice_counts = {k: v for k, v in slice_counts.items() if k in set(os.path.dirname(f) for f in dicom_files)}
                 mr_dirs = list(set(os.path.dirname(f) for f in dicom_files))
 
+            # Record the combined result so it can be checkpointed and resumed
+            combined_result = (mr_dirs, dicom_files, slice_counts)
+
         else:
             # Default layout: staging lives inside scan_dir, so a single walk
             # of scan_dir covers both extracted archives and loose DICOM
@@ -821,7 +891,20 @@ def main(cfg: ScanConfig, logger: logging.Logger, out_name: str = 'Data_table.cs
                     r1[1] + r2[1],
                     slice_counts,
                 )
-            mr_dirs, dicom_files, slice_counts = combined_result
+
+    # Unpack the combined scan+select result (fresh compute OR resumed from
+    # checkpoint).  Outside the `combined_result is None` guard so a resumed
+    # run also binds these names (a resume hit previously fell through with
+    # mr_dirs/dicom_files/slice_counts unbound).
+    mr_dirs, dicom_files, slice_counts = combined_result
+
+    # Persist the scan+select result so a killed walk can resume without
+    # re-walking the entire tree.  Only saved when the walk found DICOM files.
+    if dicom_files:
+        try:
+            save_checkpoint(cfg, logger, 'scan_and_select', combined_result)
+        except Exception:
+            pass
 
     # Fallback to two-pass if combined pass found nothing and we haven't already
     if not dicom_files:
@@ -834,6 +917,10 @@ def main(cfg: ScanConfig, logger: logging.Logger, out_name: str = 'Data_table.cs
         if dicom_dirs is None:
             dicom_dirs = _find_all_dicom_dirs_impl(
                 cfg, logger, scan_dir, n_test=n_test_val)
+            try:
+                save_checkpoint(cfg, logger, 'dirs', dicom_dirs)
+            except Exception:
+                pass
         mr_dirs = dicom_dirs
         worker_results = run_function(
             logger, _find_dicom_worker, dicom_dirs,
@@ -895,6 +982,8 @@ def main(cfg: ScanConfig, logger: logging.Logger, out_name: str = 'Data_table.cs
                 logger.info(f'Removed checkpoint file: {chk_path}')
             except Exception as e:
                 logger.error(f'Error removing checkpoint file {chk_path}: {e}')
+
+    memtrack.stop()
 
 
 # ---------------------------------------------------------------------------
