@@ -501,11 +501,17 @@ class TestNonWritableLogDir(unittest.TestCase):
         """Run get_logger in a subprocess; returns CompletedProcess.
 
         A subprocess is used because the non-writable ancestor is chmod-ed
-        here, so re-entrant logger state must be freshly imported."""
+        here, so re-entrant logger state must be freshly imported. The child
+        drops to an unprivileged uid (65534) when started as root — as CI
+        containers are — so the chmod-555 ancestor actually blocks writes;
+        root's CAP_DAC_OVERRIDE would otherwise bypass the simulation.
+        toolbox is imported before the drop, so repo readability is moot."""
         code = (
-            "import sys, time\n"
+            "import sys, os, time\n"
             "sys.path.insert(0, sys.argv[1])\n"
             "import toolbox as tb\n"
+            "if os.geteuid() == 0:\n"
+            "    os.setgid(65534); os.setuid(65534)\n"
             "save_dir = sys.argv[2]\n"
             "lgr = tb.get_logger('ro_sim', save_dir=save_dir)\n"
             "lgr.info('RO_SIM_MARKER_' + 'M1')\n"
